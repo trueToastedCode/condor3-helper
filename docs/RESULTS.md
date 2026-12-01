@@ -39,3 +39,29 @@ Checks: the game's destructor releases VB/IB/input layout (refcount 0 after free
 ## Look
 Screenshots with the game's own autogen and with streaming are indistinguishable at the start, 2 km behind at 400 m and 5 km behind at
 700 m (`postfx/shots/off_*.png` / `on_*.png` in the game folder). Close views show the 3D buildings and trees, lit like before.
+
+# Oahu, a big landscape (Windows 10, i5-7500 4 cores, 16 GB, RX 5700 XT, game and landscape on a hard disk; 2026-12-01)
+69 autogen tiles (lazy mode), 22.7 GB of C3D (L20/L19 near Wheeler, up to 34.8 M vertices and 1.36 GB per tile), 12353 textures (33 GB).
+
+Before (protocol v4): fixed 4 x 4 chunks per lazy tile, so dense chunks of 50-219 MB did not fit the 48 MB arena and were dropped
+(361 "too large" lines in one flight: missing buildings); texture ids stopped at 4096 (white autogen); a tile was cut inside the
+request (25 s for 9 6, streaming stopped meanwhile) and dropped again above 1.5 GB, so the same tiles were read again and again; every
+texture file served stayed in the helper. The game froze for 1.6-4.2 s again and again (stream thread waiting for the helper, pagefile
+peak 11 GB).
+
+After (v6: split dense chunks, background cutting at low disk priority, cache files, all texture ids, memory cache sized by the RAM
+that is free, look-ahead):
+- First visit: tile 9 6 cut in 28 s in the background -> 150 chunks (45 splits), cache file 2.1 GB written in 24 s; the mod streamed
+  the other tiles meanwhile. Nothing dropped. At Wheeler 343 chunks, 23.6 M triangles resident, 60 fps, 32-bit process 1.5 GB
+  committed. 6070 texture ids in use at the mountain spot (white before).
+- Next flights: OPEN with 31-50 tiles from cache files in 0.3-0.5 s (every chunk known at once).
+- Cache files: 50 tiles 14.5 GB for 14.3 GB of their C3D (ratio 1.0).
+- Helper memory with Firefox and Docker open: 2.2-3.6 GB (available memory stays at the 3.3 GB reserve, it gives back the rest).
+- "Flight" test: frozen glider moved 60 m/s for 3 minutes from Wheeler to the Waianae ridge (11 km, climbing to 1480 m), ~10800 frames:
+  17-19 frames over 30 ms, at most one of them with streaming work over half the frame. Left:
+  - the game's own terrain window refresh when a tile boundary is crossed (~240 ms, "Cache threads started ... Landscape refresh
+    stopped" in Logs/Logfile.txt; also with almost no autogen, `range 1000`),
+  - one ~410 ms frame at the same place in every run, in the frame where one particular chunk (5637 KB answer) goes live; the mod's
+    own work in that frame is under 2 ms, so the time is spent inside the game once the model is in its list (draw or collision
+    test). Not found yet; with `range 1000` it does not happen.
+  - ~4 s at the very start of every flight, also without our streaming work (stream thread idle): the game's start.

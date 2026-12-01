@@ -17,6 +17,16 @@ This project moves the heavy data out of the game:
   level 19 up to 3 km, the tile's coarsest real level (e.g. L17) out to the view range, the generated (clustered) versions only where
   nothing real exists. It turns each answer into a real game model that the game draws with its own shaders. Chunks that move out of
   range are freed. Each chunk tells the mod per LOD whether it is real data of a 3D-tiles level or generated (`C3hChunkInfo.level`).
+- big landscapes (more than 64 autogen tiles: native ones like Slovenia3, photo-scenery islands like Oahu with 22.7 GB of C3D) are
+  not cut at OPEN: a background thread cuts a tile (low disk priority) the first time one of its chunks is wanted, nearest first,
+  and writes it to a cache file `<game>\postfx\agcache\<landscape>\tXXXYYY.c3hc` (checked against the source files' size and time;
+  about as large as the tile's C3D files). Until a tile is ready its chunks answer "pending"; then a "layout" answer tells the mod the
+  tile's chunks (dense parts split into extra chunk indices, up to `C3hLandscape.max_chunks`). The next flight knows every cached tile
+  at OPEN.
+- memory: being 64-bit, the helper keeps chunk answers and texture files in memory as long as the machine can spare it (at most half
+  the RAM; a fifth of the RAM, at least 2.5 GB, always stays available for the game and Windows; least recently used goes first).
+  The mod sends once a second what it will want when the camera is `ahead` metres closer (`C3H_REQ_PREFETCH`); the helper cuts those
+  tiles and loads those chunks and their textures before they are asked for.
 - the two talk through shared memory in the same CrossOver bottle / Windows session (`include/c3h_proto.h`).
 
 Result with `OrlyDemo`: **~0.9 GB instead of 2.3 GB** in flight, same look (see docs/RESULTS.md).

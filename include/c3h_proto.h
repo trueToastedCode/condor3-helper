@@ -12,7 +12,7 @@
 #include <stdint.h>
 
 #define C3H_MAGIC        0x48334343u     /* 'CC3H' */
-#define C3H_VERSION      5u
+#define C3H_VERSION      6u
 #define C3H_HEADER_SIZE  4096u
 #define C3H_ARENA_SIZE   (48u << 20)     /* answer buffer; also limits the size of one chunk / texture */
 
@@ -22,7 +22,9 @@ enum {
                            // answer (status 0) = C3hChunk + C3hPart[] + vertices + indices; see C3H_ST_* for the other answers
     C3H_REQ_TEXTURE = 3,   // req_arg = {texture id, lod};   answer = a complete .dds file (lod = mip levels dropped)
     C3H_REQ_STATS   = 4,   // answer: text in resp_msg
-    C3H_REQ_QUIT    = 5
+    C3H_REQ_QUIT    = 5,
+    C3H_REQ_PREFETCH = 6   // the mod writes C3hPrefetch + C3hPrefetchItem[n] into the arena first: chunks it will probably want soon
+                           // (nearest first; replaces the previous list). The helper loads them into memory in the background.
 };
 
 // status of a CHUNK answer
@@ -73,6 +75,10 @@ typedef struct C3hChunkInfo {
     int8_t   level[C3H_MAX_LOD];        // what each LOD is: > 0 = real export data of that 3D-tiles level (finest level in it),
                                         // 0 = real full detail of unknown level (no Autogen/lods.txt), -1 = generated (clustering)
 } C3hChunkInfo;
+
+typedef struct C3hPrefetch { uint32_t n; } C3hPrefetch;                   // followed by C3hPrefetchItem[n]
+typedef struct C3hPrefetchItem { uint32_t chunk; int32_t lod; float dist; } C3hPrefetchItem;
+#define C3H_MAX_PREFETCH 2048
 
 typedef struct C3hLayout { uint32_t n; } C3hLayout;                       // followed by C3hLayoutEntry[n]
 typedef struct C3hLayoutEntry { uint32_t index; C3hChunkInfo info; } C3hLayoutEntry;

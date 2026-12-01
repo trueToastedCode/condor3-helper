@@ -116,9 +116,29 @@ static C3hChunkInfo* g_info; static ChunkData* g_chunks; static uint32_t g_nchun
 static char     (*g_tex)[260]; static volatile uint32_t g_ntex;  // texture paths relative to Autogen/
 static uint32_t   g_texCap;                                       // allocated entries (big landscapes: fixed at OPEN, = n_textures for the mod)
 static int32_t*   g_texHash; static uint32_t g_texHashCap;       // name -> id (open addressing, lower-case FNV)
-static Buf*       g_texfile;                                      // loaded on demand, kept up to TEX_CACHE bytes (least recently used go)
-static DWORD*     g_texLast; static uint64_t g_texCacheBytes; static unsigned g_texEvicted;
-#define TEX_CACHE (384ull << 20)
+static Buf*       g_texfile;                                      // loaded on demand / ahead, kept up to g_texBudget (least recently used go)
+static DWORD*     g_texLast; static uint64_t g_texCacheBytes, g_texBudget = 384ull << 20; static unsigned g_texEvicted, g_texAhead;
+static CRITICAL_SECTION g_texFileLock;                            // g_texfile / g_texLast / g_texCacheBytes (main loop and worker)
+
+// ---- memory ------------------------------------------------------------------------------------------------------
+// The helper is 64-bit: it may hold far more than the game could. What it holds (chunk answers that also exist in a cache file,
+// texture files) is a cache in front of the disk and grows as long as the machine has memory to spare: at most g_ramCap
+// (half the RAM), and only while more than g_ramReserve stays available for the game and Windows. When the available memory
+// drops below the reserve (the game loads, another program starts), the least recently used is let go (MemTrim, worker thread).
+static uint64_t   g_ramCap, g_ramReserve, g_ramChunks; static unsigned g_ramEvicted, g_aheadLoaded, g_ramHits;
+static void MemInit(void) {
+    MEMORYSTATUSEX ms; ms.dwLength = sizeof ms; GlobalMemoryStatusEx(&ms);
+    g_ramCap = ms.ullTotalPhys / 2;
+    g_ramReserve = ms.ullTotalPhys / 5; if (g_ramReserve < (2560ull << 20)) g_ramReserve = 2560ull << 20; if (g_ramReserve > (6ull << 30)) g_ramReserve = 6ull << 30;
+    g_texBudget = g_ramCap / 4; if (g_texBudget < (384ull << 20)) g_texBudget = 384ull << 20;
+}
+static int64_t MemHeadroom(void) {                                // bytes that may still be taken (< 0: give back)
+    MEMORYSTATUSEX ms; int64_t h, c; ms.dwLength = sizeof ms; GlobalMemoryStatusEx(&ms);
+    h = (int64_t)ms.ullAvailPhys - (int64_t)g_ramReserve;
+    c = (int64_t)g_ramCap - (int64_t)(g_ramChunks + g_texCacheBytes);
+    return h < c ? h : c;
+}
+static int MemRoom(uint64_t n) { return MemHeadroom() > (int64_t)n + (256ll << 20); }
 static uint8_t  (*g_texDrop)[LODS];                               // mip levels to drop per texture and LOD (0xff = kTexLod):
                                                                   // a detail set's own atlas pages are already coarse -> 0
 static CRITICAL_SECTION g_texLock;                                // TexId is called from the OPEN worker threads
@@ -143,8 +163,11 @@ static uint32_t*  g_tileFirstExtra; static uint32_t* g_tileNExtra; static uint8_
 static HANDLE*    g_tileFile;                                     // cache file (read), NULL = chunks in memory
 static int32_t**  g_tileTexMap; static uint32_t* g_tileNTex;      // cache file texture index -> texture id
 static uint64_t*  g_tileBytes; static uint64_t g_lazyBytes, g_lazyBudget; static unsigned g_tilesRead, g_tilesDropped, g_tilesCached, g_cacheHits;
-static CRITICAL_SECTION g_tileLock; static HANDLE g_workEv; static volatile int g_busyTile = -1;
+static CRITICAL_SECTION g_tileLock; static HANDLE g_workEv; static volatile int g_busyTile = -1, g_aheadBusy;
 static char       g_cacheDir[MAX_PATH];
+static DWORD*     g_blobUse;                                      // [slot * LODS]: last time the answer in memory was served or loaded
+static HANDLE*    g_tileFileBg;                                   // the worker's own handle of a cache file (low I/O priority)
+static C3hPrefetchItem* g_pref; static uint32_t g_npref; static volatile LONG g_prefGen; static CRITICAL_SECTION g_prefLock;
 
 static uint32_t NameHash(const char* s) { uint32_t h = 2166136261u; for (; *s; s++) { unsigned c = (unsigned char)*s; if (c >= 'A' && c <= 'Z') c += 32; h = (h ^ c) * 16777619u; } return h; }
 static void TexArrays(uint32_t cap) {                             // (re)allocates the per-texture arrays for cap entries
@@ -427,6 +450,8 @@ static void ProcessTile(TileJob* J) {
 static TileJob* g_jobs; static int g_njobs; static volatile LONG g_nextJob;
 static int LoadTileCache(int j);
 static DWORD WINAPI LazyWorker(LPVOID unused);
+static int TexEnsure(int id, int low, char* msg);
+static void TexEvict(int keep, uint64_t limit);
 static DWORD WINAPI TileWorker(LPVOID unused) {
     (void)unused;
     for (;;) { LONG k = InterlockedIncrement(&g_nextJob) - 1; if (k >= g_njobs) return 0; ProcessTile(&g_jobs[k]); }
@@ -438,10 +463,12 @@ static int OpenLandscape(const char* dir, char* msg) {
     strncpy(g_dir, dir, sizeof g_dir - 1);
     // a new OPEN replaces everything
     { uint32_t i, l; int k;
-      g_lazy = 0; while (g_busyTile >= 0) Sleep(50);              // the background reader finishes its tile first
+      g_lazy = 0; while (g_busyTile >= 0 || g_aheadBusy) Sleep(50); // the background worker finishes its tile first
       for (i = 0; i < g_nchunks; i++) for (l = 0; l < LODS; l++) free(g_chunks[i].blob[l].p);
       for (i = 0; i < g_ntex; i++) free(g_texfile[i].p);
-      for (k = 0; g_tileFile && k < g_njobs; k++) { if (g_tileFile[k]) CloseHandle(g_tileFile[k]); free(g_tileTexMap[k]); }
+      for (k = 0; g_tileFile && k < g_njobs; k++) { if (g_tileFile[k]) CloseHandle(g_tileFile[k]); if (g_tileFileBg[k]) CloseHandle(g_tileFileBg[k]); free(g_tileTexMap[k]); }
+      free(g_blobUse); free(g_tileFileBg); g_blobUse = NULL; g_tileFileBg = NULL; g_ramChunks = 0;
+      EnterCriticalSection(&g_prefLock); g_npref = 0; g_prefGen++; LeaveCriticalSection(&g_prefLock);
       free(g_chunks); free(g_info); free(g_tex); free(g_texfile); free(g_texDrop); free(g_texLast); free(g_texHash);
       g_chunks = NULL; g_info = NULL; g_tex = NULL; g_texfile = NULL; g_texDrop = NULL; g_texLast = NULL; g_texHash = NULL;
       g_nchunks = g_ntex = g_texCap = g_texHashCap = 0; g_texCacheBytes = 0;
@@ -502,6 +529,7 @@ static int OpenLandscape(const char* dir, char* msg) {
         g_tileReq = calloc((size_t)g_njobs + 1, sizeof *g_tileReq); g_tileDist = calloc((size_t)g_njobs + 1, sizeof *g_tileDist);
         g_tileBytes = calloc((size_t)g_njobs + 1, sizeof *g_tileBytes); g_tileSent = calloc((size_t)g_njobs + 1, 1);
         g_tileFirstExtra = malloc(((size_t)g_njobs + 1) * 4); memset(g_tileFirstExtra, 0xff, ((size_t)g_njobs + 1) * 4); g_tileNExtra = calloc((size_t)g_njobs + 1, 4);
+        g_blobUse = calloc((size_t)(g_cap + 1) * LODS, sizeof *g_blobUse); g_tileFileBg = calloc((size_t)g_njobs + 1, sizeof *g_tileFileBg);
         g_tileFile = calloc((size_t)g_njobs + 1, sizeof *g_tileFile); g_tileTexMap = calloc((size_t)g_njobs + 1, sizeof *g_tileTexMap); g_tileNTex = calloc((size_t)g_njobs + 1, 4);
         // texture ids: as many as there are texture files (the mod reserves this many), plus spare
         _snprintf(p, sizeof p, "%s\\Autogen", dir); ntexf = CountTextureFiles(p, 0);
@@ -683,14 +711,14 @@ static int WriteTileCache(int j, const Leaf* lf, const uint32_t* slot, uint32_t 
     }
     hr = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
     if (hr == INVALID_HANDLE_VALUE) { free(gl); free(cl); return 0; }
-    EnterCriticalSection(&g_tileLock);                           // from now on served from the file
-    for (i = 0; i < n; i++) if (slot[i] != NO_SLOT) for (l = 0; l < LODS; l++) {
-        Buf* b = &g_chunks[slot[i]].blob[l];
-        g_off[(size_t)slot[i] * LODS + l] = cl[i].off[l];
-        free(b->p); b->p = NULL; b->n = 0;
-    }
+    EnterCriticalSection(&g_tileLock);                           // from now on the file has them: what is in memory is a cache (MemTrim)
+    {   DWORD old = GetTickCount() - 600000;                     // all of a tile (up to GBs), most of it not wanted soon: these go first,
+        for (i = 0; i < n; i++) if (slot[i] != NO_SLOT) for (l = 0; l < LODS; l++) {   // before what was served or loaded ahead
+            g_off[(size_t)slot[i] * LODS + l] = cl[i].off[l];
+            if (g_chunks[slot[i]].blob[l].p) g_blobUse[(size_t)slot[i] * LODS + l] = old;
+        } }
     g_tileFile[j] = hr; g_tileTexMap[j] = gl; g_tileNTex[j] = ntex;
-    g_lazyBytes -= g_tileBytes[j]; g_tileBytes[j] = 0; g_tilesCached++;
+    g_lazyBytes -= g_tileBytes[j]; g_ramChunks += g_tileBytes[j]; g_tileBytes[j] = 0; g_tilesCached++;
     LeaveCriticalSection(&g_tileLock);
     Log("tile %d %d: cache file written (%.0f MB, %u textures, %lu ms)", J->tx, J->ty, off / 1048576.0, ntex, GetTickCount() - t0);
     free(cl);
@@ -738,11 +766,106 @@ static void ReadTile(int j) {
     DropTiles(j);
 }
 
-// Background reader: the wanted tile nearest to the camera first; tiles nobody asked for in 10 s are forgotten.
+// Gives memory back when the machine needs it (available memory below g_ramReserve) or above g_ramCap: chunk answers that are
+// also in a cache file, least recently used first (not the ones used in the last 2 s), then texture files.
+typedef struct { DWORD use; uint32_t key; } UseKey;
+static DWORD g_cmpNow;
+static int CmpUse(const void* a, const void* b) { DWORD x = g_cmpNow - ((const UseKey*)a)->use, y = g_cmpNow - ((const UseKey*)b)->use; return x > y ? -1 : x < y; }
+static void MemTrim(void) {
+    int64_t need = -MemHeadroom(); uint32_t i, l, n = 0, k; UseKey* cand; DWORD now = GetTickCount(); unsigned freed = 0; uint64_t before = g_ramChunks + g_texCacheBytes;
+    if (need <= 0 || !g_lazy) return;
+    g_cmpNow = now;
+    need += 128ll << 20;                                          // a little more, so it does not run again at once
+    EnterCriticalSection(&g_tileLock);
+    cand = malloc(((size_t)g_nextExtra * LODS + 1) * sizeof *cand);
+    for (i = 0; i < g_nextExtra; i++) for (l = 0; l < LODS; l++) {
+        size_t s = (size_t)i * LODS + l;
+        if (g_chunks[i].blob[l].p && g_off[s] && now - g_blobUse[s] > 2000) { cand[n].use = g_blobUse[s]; cand[n].key = (uint32_t)s; n++; }
+    }
+    qsort(cand, n, sizeof *cand, CmpUse);
+    {   int64_t share = (int64_t)((double)need * (double)g_ramChunks / (double)(g_ramChunks + g_texCacheBytes + 1));   // each kind gives
+        for (k = 0; k < n && share > 0; k++) {                                                                          // back by its size
+            Buf* b = &g_chunks[cand[k].key / LODS].blob[cand[k].key % LODS];
+            need -= (int64_t)b->n; share -= (int64_t)b->n; g_ramChunks -= b->n; free(b->p); b->p = NULL; b->n = 0; g_ramEvicted++; freed++;
+        } }
+    LeaveCriticalSection(&g_tileLock);
+    free(cand);
+    if (need > 0) {
+        EnterCriticalSection(&g_texFileLock);
+        TexEvict(-1, g_texCacheBytes > (uint64_t)need ? g_texCacheBytes - (uint64_t)need : 0);
+        LeaveCriticalSection(&g_texFileLock);
+    }
+    Log("memory: gave back %.0f MB (%u chunk answers, the rest texture files) for the game and Windows; now holding %.0f MB",
+        (double)(before - g_ramChunks - g_texCacheBytes) / 1048576.0, freed, (double)(g_ramChunks + g_texCacheBytes) / 1048576.0);
+}
+
+// Ahead of need (worker): chunk c's answer at LOD l from tile j's cache file into memory, with its textures.
+static void AheadChunk(int j, uint32_t c, int l) {
+    uint64_t off; uint32_t n, k; uint8_t* p; DWORD got = 0; OVERLAPPED o; HANDLE h; C3hChunk* ch; C3hPart* pt;
+    EnterCriticalSection(&g_tileLock);
+    off = g_off[(size_t)c * LODS + l]; n = g_info[c].bytes[l];
+    if (g_chunks[c].blob[l].p || !off || !n || !g_tileFile[j]) { LeaveCriticalSection(&g_tileLock); return; }
+    LeaveCriticalSection(&g_tileLock);
+    if (!MemRoom(n)) return;
+    if (!(h = g_tileFileBg[j])) {
+        char path[MAX_PATH * 2]; CachePath(path, sizeof path, j);
+        h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
+        if (h == INVALID_HANDLE_VALUE) return;
+        LowIoPriority(h); g_tileFileBg[j] = h;
+    }
+    if (!(p = malloc(n))) return;
+    memset(&o, 0, sizeof o); o.Offset = (DWORD)off; o.OffsetHigh = (DWORD)(off >> 32);
+    if (!ReadFile(h, p, n, &got, &o) || got != n) { free(p); return; }
+    ch = (C3hChunk*)p; pt = (C3hPart*)(ch + 1);
+    for (k = 0; k < ch->n_parts; k++) if (pt[k].texture >= 0) pt[k].texture = (uint32_t)pt[k].texture < g_tileNTex[j] ? g_tileTexMap[j][pt[k].texture] : -1;
+    EnterCriticalSection(&g_tileLock);
+    if (!g_chunks[c].blob[l].p) { g_chunks[c].blob[l].p = p; g_chunks[c].blob[l].n = n; g_ramChunks += n; g_blobUse[(size_t)c * LODS + l] = GetTickCount(); g_aheadLoaded++; p = NULL; }
+    LeaveCriticalSection(&g_tileLock);
+    if (p) { free(p); return; }
+    {   int ids[256]; uint32_t ni = 0;                            // its textures (ids copied under the lock, files read outside)
+        EnterCriticalSection(&g_tileLock);
+        if (g_chunks[c].blob[l].p) {
+            const C3hChunk* c2 = (const C3hChunk*)g_chunks[c].blob[l].p; const C3hPart* q = (const C3hPart*)(c2 + 1);
+            for (k = 0; k < c2->n_parts && ni < 256; k++) if (q[k].texture >= 0) ids[ni++] = q[k].texture;
+        }
+        LeaveCriticalSection(&g_tileLock);
+        for (k = 0; k < ni; k++) if (MemRoom(4u << 20)) TexEnsure(ids[k], 1, NULL);
+    }
+}
+static int AnyTileWanted(void) { int k; for (k = 0; k < g_njobs; k++) if (g_tileState[k] == 1) return 1; return 0; }
+// Works through the mod's list of chunks it will probably want soon (nearest first): tiles not cut yet are queued for cutting
+// (behind the ones the mod is waiting for), chunks of cut tiles are loaded into memory. Returns when the list is done or replaced,
+// or a tile is wanted.
+static void AheadWork(void) {
+    LONG gen = g_prefGen; uint32_t k;
+    for (k = 0; g_lazy; k++) {
+        C3hPrefetchItem it; uint32_t j; LONG st; DWORD now = GetTickCount();
+        EnterCriticalSection(&g_prefLock);
+        if (gen != g_prefGen || k >= g_npref) { LeaveCriticalSection(&g_prefLock); return; }
+        it = g_pref[k];
+        LeaveCriticalSection(&g_prefLock);
+        if (AnyTileWanted()) return;
+        if (it.chunk >= g_cap || it.lod < 0 || it.lod >= LODS || (j = g_slotTile[it.chunk]) == NO_SLOT) continue;
+        EnterCriticalSection(&g_tileLock);
+        st = g_tileState[j];
+        if (st == 0 || st == 1) {                                 // not cut yet: wanted, a bit behind the tiles the mod waits for
+            float d = it.dist + 2000.0f;
+            if (st == 0 || now - g_tileReq[j] > 1000 || d < g_tileDist[j]) g_tileDist[j] = d;
+            g_tileState[j] = 1; g_tileReq[j] = now;
+        }
+        LeaveCriticalSection(&g_tileLock);
+        if (st == 0 || st == 1) return;
+        if (st == 2) AheadChunk((int)j, it.chunk, it.lod);
+    }
+}
+
+// Background worker: gives memory back when needed, cuts the wanted tiles (nearest to the camera first; tiles nobody asked for
+// in 10 s are forgotten), then loads what the mod will probably want soon.
 static DWORD WINAPI LazyWorker(LPVOID unused) {
     (void)unused;
     for (;;) {
-        WaitForSingleObject(g_workEv, 1000);
+        WaitForSingleObject(g_workEv, 250);
+        MemTrim();
         for (;;) {
             int j = -1, k; float bd = 1e30f; DWORD now = GetTickCount();
             EnterCriticalSection(&g_tileLock);
@@ -756,7 +879,11 @@ static DWORD WINAPI LazyWorker(LPVOID unused) {
             Log("tile %d %d: reading (wanted at %.0f m)", g_jobs[j].tx, g_jobs[j].ty, bd);
             ReadTile(j);
             g_busyTile = -1;
+            MemTrim();
         }
+        g_aheadBusy = 1;
+        if (g_lazy) AheadWork();
+        g_aheadBusy = 0;
     }
     return 0;
 }
@@ -923,33 +1050,52 @@ static int GenMips(Buf* f, int* outMips) {
     return 1;
 }
 
-// Texture files stay in memory up to TEX_CACHE bytes (a photo-scenery landscape has GBs of them); the least recently used go first.
-static void TexEvict(int keep) {
-    while (g_texCacheBytes > TEX_CACHE) {
+// Texture files stay in memory up to g_texBudget (a photo-scenery landscape has GBs of them) and while the machine has memory to
+// spare (MemTrim); the least recently used go first. Under g_texFileLock.
+static void TexEvict(int keep, uint64_t limit) {
+    while (g_texCacheBytes > limit) {
         uint32_t i, n = g_ntex; int best = -1; DWORD oldest = 0, now = GetTickCount();
         for (i = 0; i < n; i++) if ((int)i != keep && g_texfile[i].p && (best < 0 || now - g_texLast[i] > oldest)) { best = (int)i; oldest = now - g_texLast[i]; }
         if (best < 0) break;
         g_texCacheBytes -= g_texfile[best].n; free(g_texfile[best].p); g_texfile[best].p = NULL; g_texfile[best].n = 0; g_texEvicted++;
     }
 }
-
-// DDS with the first <drop> mip levels removed (DXT1/3/5 or 32-bit uncompressed, no DX10 header).
-static size_t MakeTexture(uint8_t* dst, size_t cap, int id, int drop, char* msg) {
-    Buf* f; uint32_t hgt, wid, mips, pfFlags, fourcc, bits; size_t off = 128, sz; int bs = 0, i;
-    if (id < 0 || (uint32_t)id >= g_ntex) { sprintf(msg, "bad texture id %d", id); return 0; }
-    f = &g_texfile[id];
-    if (!f->p) {
-        char p[MAX_PATH * 2]; _snprintf(p, sizeof p, "%s\\Autogen\\%s", g_dir, g_tex[id]);
-        *f = ReadFileAll(p);
-        if (!f->p) { sprintf(msg, "cannot read %s", p); return 0; }
-        if (f->n >= 8 && !memcmp(f->p, "\x89PNG", 4)) { if (PngToDds(f)) Log("TEXTURE %d: %s is a PNG, converted to a 32-bit DDS", id, g_tex[id]); }
-        else if (f->n >= 128 && !memcmp(f->p, "DDS ", 4)) {
-            int nm = 0; DWORD t0 = GetTickCount();
-            if (GenMips(f, &nm)) Log("TEXTURE %d: %s had no mip levels: %d generated (%lu ms)", id, g_tex[id], nm, GetTickCount() - t0);
-        }
-        g_texCacheBytes += f->n;
-        TexEvict(id);
+// Makes sure texture id's file is in memory (read, PNG -> DDS, mip levels made); the reading happens outside the lock.
+// low = read with a low I/O priority (the worker, ahead of need). 0 = cannot be read.
+static int TexEnsure(int id, int low, char* msg) {
+    char p[MAX_PATH * 2]; Buf f;
+    EnterCriticalSection(&g_texFileLock);
+    if (g_texfile[id].p) { g_texLast[id] = GetTickCount(); LeaveCriticalSection(&g_texFileLock); return 1; }
+    LeaveCriticalSection(&g_texFileLock);
+    _snprintf(p, sizeof p, "%s\\Autogen\\%s", g_dir, g_tex[id]);
+    f = low ? ReadFileLow(p) : ReadFileAll(p);
+    if (!f.p) { if (msg) sprintf(msg, "cannot read %s", p); return 0; }
+    if (f.n >= 8 && !memcmp(f.p, "\x89PNG", 4)) { if (PngToDds(&f)) Log("TEXTURE %d: %s is a PNG, converted to a 32-bit DDS", id, g_tex[id]); }
+    else if (f.n >= 128 && !memcmp(f.p, "DDS ", 4)) {
+        int nm = 0; DWORD t0 = GetTickCount();
+        if (GenMips(&f, &nm)) Log("TEXTURE %d: %s had no mip levels: %d generated (%lu ms)", id, g_tex[id], nm, GetTickCount() - t0);
     }
+    EnterCriticalSection(&g_texFileLock);
+    if (!g_texfile[id].p) { g_texfile[id] = f; g_texCacheBytes += f.n; if (low) g_texAhead++; } else free(f.p);
+    g_texLast[id] = GetTickCount();
+    TexEvict(id, g_texBudget);
+    LeaveCriticalSection(&g_texFileLock);
+    return 1;
+}
+
+static size_t MakeTextureLocked(uint8_t* dst, size_t cap, int id, int drop, char* msg);
+static size_t MakeTexture(uint8_t* dst, size_t cap, int id, int drop, char* msg) {
+    size_t r;
+    if (id < 0 || (uint32_t)id >= g_ntex) { sprintf(msg, "bad texture id %d", id); return 0; }
+    if (!TexEnsure(id, 0, msg)) return 0;
+    EnterCriticalSection(&g_texFileLock); r = MakeTextureLocked(dst, cap, id, drop, msg); LeaveCriticalSection(&g_texFileLock);
+    return r;
+}
+// DDS with the first <drop> mip levels removed (DXT1/3/5 or 32-bit uncompressed, no DX10 header).
+static size_t MakeTextureLocked(uint8_t* dst, size_t cap, int id, int drop, char* msg) {
+    Buf* f; uint32_t hgt, wid, mips, pfFlags, fourcc, bits; size_t off = 128, sz; int bs = 0, i;
+    f = &g_texfile[id];
+    if (!f->p) { sprintf(msg, "texture %d was let go meanwhile", id); return 0; }
     g_texLast[id] = GetTickCount();
     if (f->n < 128 || memcmp(f->p, "DDS ", 4)) { sprintf(msg, "not a DDS: %s", g_tex[id]); return 0; }
     memcpy(&hgt, f->p + 12, 4); memcpy(&wid, f->p + 16, 4); memcpy(&mips, f->p + 28, 4);
@@ -992,6 +1138,7 @@ static void ServeLazy(C3hHeader* hd, uint8_t* arena, uint32_t c, int l) {
         g_tileSent[j] = 1; free(sl);
     } else if (g_chunks[c].blob[l].n) {                                             // in memory
         memcpy(arena, g_chunks[c].blob[l].p, g_chunks[c].blob[l].n); hd->resp_size = (uint32_t)g_chunks[c].blob[l].n;
+        g_blobUse[(size_t)c * LODS + l] = now; g_ramHits++;
     } else if (g_off[(size_t)c * LODS + l] && g_tileFile[j]) {                      // in the tile's cache file
         uint32_t n = g_info[c].bytes[l]; DWORD got = 0; OVERLAPPED o; uint64_t off = g_off[(size_t)c * LODS + l];
         memset(&o, 0, sizeof o); o.Offset = (DWORD)off; o.OffsetHigh = (DWORD)(off >> 32);
@@ -1001,6 +1148,10 @@ static void ServeLazy(C3hHeader* hd, uint8_t* arena, uint32_t c, int l) {
             C3hChunk* h = (C3hChunk*)arena; C3hPart* p = (C3hPart*)(h + 1); uint32_t k;
             for (k = 0; k < h->n_parts; k++) if (p[k].texture >= 0) p[k].texture = (uint32_t)p[k].texture < g_tileNTex[j] ? g_tileTexMap[j][p[k].texture] : -1;
             hd->resp_size = n; g_cacheHits++;
+            if (MemRoom(n)) {                                                       // keep it: asked again (LOD back) -> from memory
+                uint8_t* m = malloc(n);
+                if (m) { memcpy(m, arena, n); g_chunks[c].blob[l].p = m; g_chunks[c].blob[l].n = n; g_ramChunks += n; g_blobUse[(size_t)c * LODS + l] = now; }
+            }
         }
     } else hd->status = C3H_ST_EMPTY;
     LeaveCriticalSection(&g_tileLock);
@@ -1014,8 +1165,11 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--log")) strncpy(logp, argv[++i], sizeof logp - 1);
     }
     if (logp[0]) g_log = fopen(logp, "w");
-    InitializeCriticalSection(&g_texLock); InitializeCriticalSection(&g_tileLock); g_workEv = CreateEventA(NULL, FALSE, FALSE, NULL);
-    Log("c3helper %s, 64-bit=%d, pid arg %lu", __DATE__, (int)(sizeof(void*) == 8), (unsigned long)pid);
+    InitializeCriticalSection(&g_texLock); InitializeCriticalSection(&g_tileLock); InitializeCriticalSection(&g_texFileLock); InitializeCriticalSection(&g_prefLock);
+    g_workEv = CreateEventA(NULL, FALSE, FALSE, NULL);
+    MemInit();
+    Log("c3helper %s, 64-bit=%d, pid arg %lu; memory: up to %llu MB while %llu MB stay available for the game and Windows (textures up to %llu MB)",
+        __DATE__, (int)(sizeof(void*) == 8), (unsigned long)pid, (unsigned long long)(g_ramCap >> 20), (unsigned long long)(g_ramReserve >> 20), (unsigned long long)(g_texBudget >> 20));
     if (!pid) { Log("no --pid"); return 2; }
     _snprintf(name, sizeof name, "Local\\c3h_%lu_shm", (unsigned long)pid);  map = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name);
     _snprintf(name, sizeof name, "Local\\c3h_%lu_req", (unsigned long)pid);  evReq = OpenEventA(EVENT_ALL_ACCESS, FALSE, name);
@@ -1067,9 +1221,26 @@ int main(int argc, char** argv) {
             hd->resp_size = (uint32_t)n;
             break; }
         case C3H_REQ_STATS: {
-            sprintf(hd->resp_msg, "chunks %u textures %u (files held %llu MB, %u let go); lazy %d: slots used %u of %u, tiles read %u, from cache files %u (%u answers), dropped %u, %llu MB held, reading tile %d",
-                    g_lazy ? g_nextExtra : g_nchunks, g_ntex, (unsigned long long)(g_texCacheBytes >> 20), g_texEvicted, g_lazy, g_nextExtra, g_cap,
-                    g_tilesRead, g_tilesCached, g_cacheHits, g_tilesDropped, (unsigned long long)(g_lazyBytes >> 20), g_busyTile);
+            {   MEMORYSTATUSEX ms; ms.dwLength = sizeof ms; GlobalMemoryStatusEx(&ms);
+                snprintf(hd->resp_msg, sizeof hd->resp_msg,
+                    "memory: chunks %llu MB + textures %llu MB (max %llu MB, available %llu MB, reserve %llu MB); answers from memory %u, from cache files %u, "
+                    "loaded ahead %u chunks %u textures, let go %u chunks %u textures; tiles cut %u, with cache file %u, dropped %u (%llu MB without file); "
+                    "slots %u of %u; textures %u; reading tile %d",
+                    (unsigned long long)(g_ramChunks >> 20), (unsigned long long)(g_texCacheBytes >> 20), (unsigned long long)(g_ramCap >> 20),
+                    (unsigned long long)(ms.ullAvailPhys >> 20), (unsigned long long)(g_ramReserve >> 20), g_ramHits, g_cacheHits,
+                    g_aheadLoaded, g_texAhead, g_ramEvicted, g_texEvicted, g_tilesRead, g_tilesCached, g_tilesDropped, (unsigned long long)(g_lazyBytes >> 20),
+                    g_lazy ? g_nextExtra : g_nchunks, g_lazy ? g_cap : g_nchunks, g_ntex, g_busyTile);
+                hd->resp_msg[sizeof hd->resp_msg - 1] = 0; }
+            break; }
+        case C3H_REQ_PREFETCH: {                                    // the mod's list of what it will probably want soon (replaces the last)
+            uint32_t n = ((const C3hPrefetch*)arena)->n;
+            if (n > C3H_MAX_PREFETCH) n = C3H_MAX_PREFETCH;
+            if (!g_lazy) break;
+            EnterCriticalSection(&g_prefLock);
+            g_pref = realloc(g_pref, ((size_t)n + 1) * sizeof *g_pref);
+            memcpy(g_pref, arena + sizeof(C3hPrefetch), (size_t)n * sizeof *g_pref); g_npref = n; g_prefGen++;
+            LeaveCriticalSection(&g_prefLock);
+            SetEvent(g_workEv);
             break; }
         case C3H_REQ_QUIT:
             Log("QUIT");
