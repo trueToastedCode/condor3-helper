@@ -1,6 +1,6 @@
 // c3h_proto.h - shared-memory protocol between the 32-bit Condor 3 mod (d3dx.dll) and the 64-bit helper (c3helper.exe).
 // Both sides include this file; keep it free of pointers and of types whose size differs between 32 and 64 bit.
-// A copy lives in condor3-mod/src/c3h_proto.h: keep both identical (C3H_VERSION is checked at runtime).
+// condor3-mod compiles this file and src/c3h_client.c straight from this repo (git submodule); C3H_VERSION is checked at runtime.
 //
 // Objects (all in the same CrossOver bottle / Windows session, <pid> = process id of Condor.exe, decimal):
 //   file mapping  Local\c3h_<pid>_shm    C3hHeader at offset 0, arena at offset C3H_HEADER_SIZE
@@ -12,16 +12,27 @@
 #include <stdint.h>
 
 #define C3H_MAGIC        0x48334343u     /* 'CC3H' */
-#define C3H_VERSION      4u
+#define C3H_VERSION      5u
 #define C3H_HEADER_SIZE  4096u
 #define C3H_ARENA_SIZE   (48u << 20)     /* answer buffer; also limits the size of one chunk / texture */
 
 enum {
     C3H_REQ_OPEN    = 1,   // req_path = landscape folder; answer = C3hLandscape + C3hChunkInfo[n_chunks]
-    C3H_REQ_CHUNK   = 2,   // req_arg = {chunk index, lod};  answer = C3hChunk + C3hPart[] + vertices + indices
+    C3H_REQ_CHUNK   = 2,   // req_arg = {chunk index, lod, distance from the camera in m (priority of the tile read)};
+                           // answer (status 0) = C3hChunk + C3hPart[] + vertices + indices; see C3H_ST_* for the other answers
     C3H_REQ_TEXTURE = 3,   // req_arg = {texture id, lod};   answer = a complete .dds file (lod = mip levels dropped)
     C3H_REQ_STATS   = 4,   // answer: text in resp_msg
     C3H_REQ_QUIT    = 5
+};
+
+// status of a CHUNK answer
+enum {
+    C3H_ST_OK      = 0,    // the chunk
+    C3H_ST_EMPTY   = 1,    // this chunk has nothing at this LOD: never ask again
+    C3H_ST_PENDING = 2,    // big landscapes: the tile is being read in the background, ask again later (nothing else changes)
+    C3H_ST_LAYOUT  = 3     // big landscapes: the tile was read for the first time and its chunks are known now. Answer = C3hLayout +
+                           // C3hLayoutEntry[n]: new chunk infos for indices of this tile (dense parts are split into new indices
+                           // >= the OPEN n_chunks, up to C3hLandscape.max_chunks). Apply them, then choose again.
 };
 
 #pragma pack(push, 4)
@@ -45,9 +56,11 @@ typedef struct C3hLandscape {
     float    tile_size;                 // metres (64 * cell size)
     uint32_t chunks_per_tile;           // chunks along one tile side
     uint32_t n_chunks;                  // C3hChunkInfo entries that follow
-    uint32_t n_textures;                // big landscapes (lazy tiles): an upper bound, ids are assigned as tiles are read
+    uint32_t n_textures;                // big landscapes (lazy tiles): an upper bound (texture files found + spare), ids are
+                                        // assigned as tiles are read
     uint32_t n_lods;                    // LOD levels available for every chunk (0 = full detail)
     float    lod_cell[C3H_MAX_LOD];     // typical vertex clustering cell per LOD (0 = a detail set); per chunk: C3hChunkInfo.err
+    uint32_t max_chunks;                // chunk indices that can ever be used (>= n_chunks; more when tiles read later get split)
 } C3hLandscape;
 
 typedef struct C3hChunkInfo {
@@ -60,6 +73,9 @@ typedef struct C3hChunkInfo {
     int8_t   level[C3H_MAX_LOD];        // what each LOD is: > 0 = real export data of that 3D-tiles level (finest level in it),
                                         // 0 = real full detail of unknown level (no Autogen/lods.txt), -1 = generated (clustering)
 } C3hChunkInfo;
+
+typedef struct C3hLayout { uint32_t n; } C3hLayout;                       // followed by C3hLayoutEntry[n]
+typedef struct C3hLayoutEntry { uint32_t index; C3hChunkInfo info; } C3hLayoutEntry;
 
 typedef struct C3hChunk {
     int16_t  tile_x, tile_y;

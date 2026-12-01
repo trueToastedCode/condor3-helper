@@ -1,4 +1,4 @@
-// c3helper.exe - 64-bit data server for the Condor 3 mod (see include/c3h_proto.h, docs/DESIGN.md).
+// c3helper.exe - 64-bit data server for the Condor 3 mod (see include/c3h_proto.h, README.md, docs/AUTOGEN_RE.md).
 //
 // Holds a landscape's complete autogen (Autogen/oXXYY.c3d + textures) in 64-bit memory, cut into chunks with several levels
 // of detail, and hands single chunks / textures to the 32-bit game through shared memory. Started by the mod:
@@ -36,6 +36,29 @@ static Buf ReadFileAll(const char* path) {
     b.p = (uint8_t*)malloc((size_t)n + 1);
     if (b.p && fread(b.p, 1, (size_t)n, f) == (size_t)n) b.n = (size_t)n; else { free(b.p); b.p = NULL; }
     fclose(f);
+    return b;
+}
+// The same with a low I/O priority (big landscapes: tiles are read while the game flies and streams its own terrain from the same
+// disk; on a hard disk the game's reads must come first or it freezes for seconds). 16 MB pieces, sequential.
+typedef BOOL (WINAPI *SetFileInfoFn)(HANDLE, int, LPVOID, DWORD);
+static void LowIoPriority(HANDLE h) {
+    static SetFileInfoFn fn; static int tried; int hint = 1;                  // FileIoPriorityHintInfo (12) = IoPriorityHintLow (1)
+    if (!tried) { tried = 1; fn = (SetFileInfoFn)(void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetFileInformationByHandle"); }
+    if (fn) fn(h, 12, &hint, sizeof hint);
+}
+static Buf ReadFileLow(const char* path) {
+    Buf b = {0, 0}; LARGE_INTEGER sz; size_t got = 0;
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (h == INVALID_HANDLE_VALUE) return b;
+    LowIoPriority(h);
+    if (GetFileSizeEx(h, &sz) && (b.p = (uint8_t*)malloc((size_t)sz.QuadPart + 1)) != NULL)
+        while (got < (size_t)sz.QuadPart) {
+            DWORD n = 0, want = (DWORD)((size_t)sz.QuadPart - got > (16u << 20) ? (16u << 20) : (size_t)sz.QuadPart - got);
+            if (!ReadFile(h, b.p + got, want, &n, NULL) || !n) break;
+            got += n;
+        }
+    CloseHandle(h);
+    if (b.p && got == (size_t)sz.QuadPart) b.n = got; else { free(b.p); b.p = NULL; }
     return b;
 }
 typedef struct { uint8_t* p; size_t n, cap; } Out;
@@ -90,40 +113,85 @@ static char       g_dir[MAX_PATH];                                // landscape f
 static uint32_t   g_tx, g_ty, g_cpt = 4;                          // tiles, chunks per tile side
 static float      g_tile = 5760.0f;
 static C3hChunkInfo* g_info; static ChunkData* g_chunks; static uint32_t g_nchunks;
-static char     (*g_tex)[260]; static uint32_t g_ntex;           // texture paths relative to Autogen/
-static Buf*       g_texfile;                                      // loaded on demand
+static char     (*g_tex)[260]; static volatile uint32_t g_ntex;  // texture paths relative to Autogen/
+static uint32_t   g_texCap;                                       // allocated entries (big landscapes: fixed at OPEN, = n_textures for the mod)
+static int32_t*   g_texHash; static uint32_t g_texHashCap;       // name -> id (open addressing, lower-case FNV)
+static Buf*       g_texfile;                                      // loaded on demand, kept up to TEX_CACHE bytes (least recently used go)
+static DWORD*     g_texLast; static uint64_t g_texCacheBytes; static unsigned g_texEvicted;
+#define TEX_CACHE (384ull << 20)
 static uint8_t  (*g_texDrop)[LODS];                               // mip levels to drop per texture and LOD (0xff = kTexLod):
                                                                   // a detail set's own atlas pages are already coarse -> 0
 static CRITICAL_SECTION g_texLock;                                // TexId is called from the OPEN worker threads
 
-// Big landscapes (the native ones: Slovenia3 has 2802 autogen tiles) cannot be cut up at OPEN: that took minutes and GBs, and the
-// game showed no autogen meanwhile. Above LAZY_TILES tiles OPEN only lists the tiles: every tile gets a fixed g_cpt x g_cpt grid
-// of chunk slots (no adaptive splits), and a tile is read and cut the first time one of its chunks is asked for (the mod asks for
-// the nearest first). Slots without triangles answer "empty". Tiles not used for a while are dropped above LAZY_BUDGET.
+// Big landscapes cannot be cut up at OPEN: Slovenia3 (native) has 2802 autogen tiles, a photo-scenery city a few GB per tile. Above
+// LAZY_TILES tiles OPEN only lists the tiles: every tile gets a g_cpt x g_cpt grid of chunk slots, and a tile is read and cut in the
+// background (LazyWorker, low I/O priority) the first time one of its chunks is asked for; meanwhile the answer is "pending" and the
+// mod streams other chunks. Dense parts are split like at OPEN (adaptive, SPLIT_BYTES); their pieces get extra slots (indices from
+// g_nbase up to g_cap) that the mod learns from a "layout" answer. A cut tile is written to a cache file
+// (<game>\postfx\agcache\<landscape>\tXXXYYY.c3hc) and its chunks are read from there on demand, so the helper holds almost nothing in memory and the next
+// flight starts with every cached tile known at once. Without a cache file (disk full) the chunks stay in memory (up to g_lazyBudget,
+// least recently used tiles are dropped and read again when needed).
 #define LAZY_TILES   64
-#define LAZY_MAX_TEX 4096                                         // texture ids are assigned as tiles are read: upper bound for the mod
-#define LAZY_BUDGET  (1536ull << 20)
+#define NO_SLOT      0xffffffffu
 static int        g_lazy;
-static uint8_t*   g_tileState;                                    // 0 = not read, 2 = chunks ready
-static DWORD*     g_tileUse;
-static uint64_t*  g_tileBytes; static uint64_t g_lazyBytes; static unsigned g_tilesRead, g_tilesDropped;
+static uint32_t   g_nbase, g_cap, g_nextExtra;                    // base slots, slots in all, next free extra slot
+static uint32_t*  g_slotTile;                                     // tile (job index) of every slot
+static uint64_t*  g_off;                                          // [slot * LODS]: offset of the answer in the tile's cache file (0 = none)
+static volatile LONG* g_tileState;                                // 0 = not read, 1 = wanted, 3 = being read, 2 = chunks ready
+static DWORD*     g_tileUse; static DWORD* g_tileReq; static float* g_tileDist;
+static uint32_t*  g_tileFirstExtra; static uint32_t* g_tileNExtra; static uint8_t* g_tileSent;
+static HANDLE*    g_tileFile;                                     // cache file (read), NULL = chunks in memory
+static int32_t**  g_tileTexMap; static uint32_t* g_tileNTex;      // cache file texture index -> texture id
+static uint64_t*  g_tileBytes; static uint64_t g_lazyBytes, g_lazyBudget; static unsigned g_tilesRead, g_tilesDropped, g_tilesCached, g_cacheHits;
+static CRITICAL_SECTION g_tileLock; static HANDLE g_workEv; static volatile int g_busyTile = -1;
+static char       g_cacheDir[MAX_PATH];
 
+static uint32_t NameHash(const char* s) { uint32_t h = 2166136261u; for (; *s; s++) { unsigned c = (unsigned char)*s; if (c >= 'A' && c <= 'Z') c += 32; h = (h ^ c) * 16777619u; } return h; }
+static void TexArrays(uint32_t cap) {                             // (re)allocates the per-texture arrays for cap entries
+    uint32_t i;
+    g_tex = realloc(g_tex, (size_t)cap * sizeof *g_tex); g_texfile = realloc(g_texfile, (size_t)cap * sizeof *g_texfile);
+    g_texDrop = realloc(g_texDrop, (size_t)cap * sizeof *g_texDrop); g_texLast = realloc(g_texLast, (size_t)cap * sizeof *g_texLast);
+    for (i = g_texCap; i < cap; i++) { g_tex[i][0] = 0; memset(&g_texfile[i], 0, sizeof(Buf)); memset(g_texDrop[i], 0xff, LODS); g_texLast[i] = 0; }
+    g_texCap = cap;
+}
+// texture id for a path (new ids as needed); drop >= 0 records the mip levels to drop at that LOD
 static int TexId(const char* t, int lod, int drop) {
-    uint32_t i; int r = -1;
+    uint32_t h, i; int r = -1;
     if (!t[0]) return -1;
     EnterCriticalSection(&g_texLock);
-    if (g_lazy && g_ntex >= LAZY_MAX_TEX) { for (i = 0; i < g_ntex; i++) if (!_stricmp(g_tex[i], t)) { r = (int)i; break; }
-                                            if (r < 0) { LeaveCriticalSection(&g_texLock); return -1; } }
-    for (i = 0; i < g_ntex; i++) if (!_stricmp(g_tex[i], t)) { r = (int)i; break; }
-    if (r < 0) {
-        g_tex = realloc(g_tex, (g_ntex + 1) * sizeof *g_tex); strcpy(g_tex[g_ntex], t);
-        g_texfile = realloc(g_texfile, (g_ntex + 1) * sizeof *g_texfile); memset(&g_texfile[g_ntex], 0, sizeof(Buf));
-        g_texDrop = realloc(g_texDrop, (g_ntex + 1) * sizeof *g_texDrop); memset(g_texDrop[g_ntex], 0xff, LODS);
-        r = (int)g_ntex++;
+    if (g_texHashCap < (g_ntex + 1) * 2) {                       // grow the hash table
+        uint32_t nc = 4096; while (nc < (g_ntex + 1) * 4) nc <<= 1;
+        free(g_texHash); g_texHash = malloc((size_t)nc * 4); memset(g_texHash, 0xff, (size_t)nc * 4); g_texHashCap = nc;
+        for (i = 0; i < g_ntex; i++) { h = NameHash(g_tex[i]) & (nc - 1); while (g_texHash[h] >= 0) h = (h + 1) & (nc - 1); g_texHash[h] = (int32_t)i; }
     }
-    g_texDrop[r][lod] = (uint8_t)drop;
+    h = NameHash(t) & (g_texHashCap - 1);
+    while (g_texHash[h] >= 0) { if (!_stricmp(g_tex[g_texHash[h]], t)) { r = g_texHash[h]; break; } h = (h + 1) & (g_texHashCap - 1); }
+    if (r < 0) {
+        if (g_ntex >= g_texCap) {
+            if (g_lazy) { static int nl; if (nl++ < 5) Log("texture %s: more textures than the %u reserved, drawn without", t, g_texCap); LeaveCriticalSection(&g_texLock); return -1; }
+            TexArrays(g_texCap ? g_texCap * 2 : 1024);
+        }
+        strncpy(g_tex[g_ntex], t, 259); g_tex[g_ntex][259] = 0;
+        r = (int)g_ntex; g_texHash[h] = r;
+        MemoryBarrier(); g_ntex++;
+    }
+    if (drop >= 0) g_texDrop[r][lod] = (uint8_t)drop;
     LeaveCriticalSection(&g_texLock);
     return r;
+}
+// files below Autogen\ other than models and lists = the textures the models can use (upper bound for the ids of big landscapes)
+static uint32_t CountTextureFiles(const char* dir, int depth) {
+    char p[MAX_PATH * 2]; WIN32_FIND_DATAA fd; HANDLE h; uint32_t n = 0;
+    _snprintf(p, sizeof p, "%s\\*", dir);
+    if ((h = FindFirstFileA(p, &fd)) == INVALID_HANDLE_VALUE) return 0;
+    do {
+        const char* e = strrchr(fd.cFileName, '.');
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (fd.cFileName[0] != '.' && depth < 4) { _snprintf(p, sizeof p, "%s\\%s", dir, fd.cFileName); n += CountTextureFiles(p, depth + 1); }
+        } else if (!e || (_stricmp(e, ".c3d") && _stricmp(e, ".txt") && _stricmp(e, ".c3hc"))) n++;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return n;
 }
 
 // open-addressing map uint64 key -> int32 value (vertex clustering)
@@ -214,6 +282,7 @@ static uint32_t BuildChunk(Buf* out, const C3d* m, int tx, int ty, int lod, cons
 typedef struct { C3hChunkInfo inf; ChunkData cd; int gx, gy, span; TriList* lists0; } Leaf;
 typedef struct {
     int tx, ty, nsrc, level[LODS]; char file[LODS][64];            // input: detail sets, finest first (level 0 = unknown)
+    int nsrc0; uint64_t srcSize[LODS], srcTime[LODS];              // the input files as listed at OPEN (cache file check)
     const C3d* m; Leaf* leaf; uint32_t nleaf, cap, split;          // output
     uint64_t tris[LODS], bytes[LODS]; uint32_t nobj, nverts, ntris; DWORD ms;
 } TileJob;
@@ -224,10 +293,10 @@ static void EmitChunk(TileJob* e, TriList* per, float x0, float y0, float size, 
     if (!ntris) return;
     memset(&inf, 0, sizeof inf); memset(&cd, 0, sizeof cd);
     inf.min[0] = inf.min[1] = inf.min[2] = 1e30f; inf.max[0] = inf.max[1] = inf.max[2] = -1e30f;
-    split = !g_lazy && depth < SPLIT_DEPTH && ntris * 44 > SPLIT_BYTES;                    // estimate: 12 B indices + ~1 vertex (32 B) per triangle
+    split = depth < SPLIT_DEPTH && ntris * 44 > SPLIT_BYTES;                               // estimate: 12 B indices + ~1 vertex (32 B) per triangle
     if (!split) {
         inf.tris[0] = BuildChunk(&cd.blob[0], m, e->tx, e->ty, 0, per, 0, 0, inf.min, inf.max);
-        split = !g_lazy && depth < SPLIT_DEPTH && cd.blob[0].n > SPLIT_BYTES && ntris > 1;
+        split = depth < SPLIT_DEPTH && cd.blob[0].n > SPLIT_BYTES && ntris > 1;
         if (split) { free(cd.blob[0].p); cd.blob[0].p = NULL; cd.blob[0].n = 0; }
     }
     if (split) {
@@ -260,7 +329,7 @@ static float LevelError(int level) { return level > 0 ? (float)(40075016.7 / (do
 
 static int LoadC3d(C3d* m, const char* file) {
     char p[MAX_PATH * 2]; Buf f;
-    _snprintf(p, sizeof p, "%s\\Autogen\\%s", g_dir, file); f = ReadFileAll(p);
+    _snprintf(p, sizeof p, "%s\\Autogen\\%s", g_dir, file); f = g_lazy ? ReadFileLow(p) : ReadFileAll(p);
     if (!f.p || !ParseC3d(m, f)) { free(f.p); memset(m, 0, sizeof *m); return 0; }
     return 1;
 }
@@ -356,6 +425,8 @@ static void ProcessTile(TileJob* J) {
 }
 
 static TileJob* g_jobs; static int g_njobs; static volatile LONG g_nextJob;
+static int LoadTileCache(int j);
+static DWORD WINAPI LazyWorker(LPVOID unused);
 static DWORD WINAPI TileWorker(LPVOID unused) {
     (void)unused;
     for (;;) { LONG k = InterlockedIncrement(&g_nextJob) - 1; if (k >= g_njobs) return 0; ProcessTile(&g_jobs[k]); }
@@ -366,10 +437,19 @@ static int OpenLandscape(const char* dir, char* msg) {
     uint64_t totTris[LODS] = {0}, totBytes[LODS] = {0};
     strncpy(g_dir, dir, sizeof g_dir - 1);
     // a new OPEN replaces everything
-    { uint32_t i, l; for (i = 0; i < g_nchunks; i++) for (l = 0; l < LODS; l++) free(g_chunks[i].blob[l].p);
+    { uint32_t i, l; int k;
+      g_lazy = 0; while (g_busyTile >= 0) Sleep(50);              // the background reader finishes its tile first
+      for (i = 0; i < g_nchunks; i++) for (l = 0; l < LODS; l++) free(g_chunks[i].blob[l].p);
       for (i = 0; i < g_ntex; i++) free(g_texfile[i].p);
-      free(g_chunks); free(g_info); free(g_tex); free(g_texfile); free(g_texDrop); g_chunks = NULL; g_info = NULL; g_tex = NULL; g_texfile = NULL; g_texDrop = NULL; g_nchunks = g_ntex = 0;
-      free(g_tileState); free(g_tileUse); free(g_tileBytes); g_tileState = NULL; g_tileUse = NULL; g_tileBytes = NULL; g_lazy = 0; g_lazyBytes = 0; g_tilesRead = g_tilesDropped = 0; }
+      for (k = 0; g_tileFile && k < g_njobs; k++) { if (g_tileFile[k]) CloseHandle(g_tileFile[k]); free(g_tileTexMap[k]); }
+      free(g_chunks); free(g_info); free(g_tex); free(g_texfile); free(g_texDrop); free(g_texLast); free(g_texHash);
+      g_chunks = NULL; g_info = NULL; g_tex = NULL; g_texfile = NULL; g_texDrop = NULL; g_texLast = NULL; g_texHash = NULL;
+      g_nchunks = g_ntex = g_texCap = g_texHashCap = 0; g_texCacheBytes = 0;
+      free((void*)g_tileState); free(g_tileUse); free(g_tileReq); free(g_tileDist); free(g_tileBytes); free(g_tileFirstExtra); free(g_tileNExtra);
+      free(g_tileSent); free(g_tileFile); free(g_tileTexMap); free(g_tileNTex); free(g_slotTile); free(g_off);
+      g_tileState = NULL; g_tileUse = g_tileReq = NULL; g_tileDist = NULL; g_tileBytes = NULL; g_tileFirstExtra = g_tileNExtra = NULL; g_tileSent = NULL;
+      g_tileFile = NULL; g_tileTexMap = NULL; g_tileNTex = NULL; g_slotTile = NULL; g_off = NULL;
+      g_lazyBytes = 0; g_tilesRead = g_tilesDropped = g_tilesCached = 0; g_nbase = g_cap = g_nextExtra = 0; g_cacheDir[0] = 0; }
     { const char* nm = strrchr(dir, '\\'); nm = nm ? nm + 1 : dir;
       _snprintf(p, sizeof p, "%s\\%s.trn", dir, nm); trn = ReadFileAll(p);
       if (trn.n < 12) { sprintf(msg, "cannot read %s", p); return -1; }
@@ -411,13 +491,47 @@ static int OpenLandscape(const char* dir, char* msg) {
         }
         free(lods.p);
     }
-    if (g_njobs > LAZY_TILES) {   // big landscape: slots only, tiles are read on demand (ReadTile)
-        uint32_t per = g_cpt * g_cpt, s2; float cs = g_tile / g_cpt;
-        g_lazy = 1; g_nchunks = (uint32_t)g_njobs * per;
-        g_info = calloc(g_nchunks + 1, sizeof *g_info); g_chunks = calloc(g_nchunks + 1, sizeof *g_chunks);
-        g_tileState = calloc((size_t)g_njobs + 1, 1); g_tileUse = calloc((size_t)g_njobs + 1, sizeof *g_tileUse); g_tileBytes = calloc((size_t)g_njobs + 1, sizeof *g_tileBytes);
+    if (g_njobs > LAZY_TILES) {   // big landscape: slots only, tiles are read on demand (LazyWorker / ReadTile) or come from their cache files
+        uint32_t per = g_cpt * g_cpt, s2, extra, ntexf, cached = 0; float cs = g_tile / g_cpt; MEMORYSTATUSEX ms; static HANDLE worker;
+        g_nbase = (uint32_t)g_njobs * per;
+        extra = 256u * (uint32_t)g_njobs; if (extra < 4096) extra = 4096; if (extra > 65536) extra = 65536;   // pieces of split chunks
+        g_cap = g_nbase + extra; g_nextExtra = g_nbase; g_nchunks = g_cap;
+        g_info = calloc(g_cap + 1, sizeof *g_info); g_chunks = calloc(g_cap + 1, sizeof *g_chunks);
+        g_slotTile = malloc(((size_t)g_cap + 1) * 4); memset(g_slotTile, 0xff, ((size_t)g_cap + 1) * 4); g_off = calloc((size_t)(g_cap + 1) * LODS, 8);
+        g_tileState = calloc((size_t)g_njobs + 1, sizeof *g_tileState); g_tileUse = calloc((size_t)g_njobs + 1, sizeof *g_tileUse);
+        g_tileReq = calloc((size_t)g_njobs + 1, sizeof *g_tileReq); g_tileDist = calloc((size_t)g_njobs + 1, sizeof *g_tileDist);
+        g_tileBytes = calloc((size_t)g_njobs + 1, sizeof *g_tileBytes); g_tileSent = calloc((size_t)g_njobs + 1, 1);
+        g_tileFirstExtra = malloc(((size_t)g_njobs + 1) * 4); memset(g_tileFirstExtra, 0xff, ((size_t)g_njobs + 1) * 4); g_tileNExtra = calloc((size_t)g_njobs + 1, 4);
+        g_tileFile = calloc((size_t)g_njobs + 1, sizeof *g_tileFile); g_tileTexMap = calloc((size_t)g_njobs + 1, sizeof *g_tileTexMap); g_tileNTex = calloc((size_t)g_njobs + 1, 4);
+        // texture ids: as many as there are texture files (the mod reserves this many), plus spare
+        _snprintf(p, sizeof p, "%s\\Autogen", dir); ntexf = CountTextureFiles(p, 0);
+        TexArrays(ntexf + 1024 > 4096 ? ntexf + 1024 : 4096);
+        // memory for tiles without a cache file: an eighth of the RAM, 1..4 GB
+        ms.dwLength = sizeof ms; GlobalMemoryStatusEx(&ms);
+        g_lazyBudget = ms.ullTotalPhys / 8; if (g_lazyBudget < (1ull << 30)) g_lazyBudget = 1ull << 30; if (g_lazyBudget > (4ull << 30)) g_lazyBudget = 4ull << 30;
+        // the input files of every tile (size, time), for the cache file check
+        for (k = 0; k < g_njobs; k++) {
+            TileJob* J = &g_jobs[k]; int s; WIN32_FILE_ATTRIBUTE_DATA fa;
+            J->nsrc0 = J->nsrc;
+            for (s = 0; s < J->nsrc; s++) {
+                _snprintf(p, sizeof p, "%s\\Autogen\\%s", dir, J->file[s]);
+                if (GetFileAttributesExA(p, GetFileExInfoStandard, &fa)) {
+                    J->srcSize[s] = ((uint64_t)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+                    J->srcTime[s] = ((uint64_t)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
+                }
+            }
+        }
+        // cache folder: <game>\postfx\agcache\<landscape> (the game folder is two levels above the landscape)
+        {   char game[MAX_PATH], *s1; const char* nm = strrchr(dir, '\\'); nm = nm ? nm + 1 : dir;
+            strncpy(game, dir, sizeof game - 1); game[sizeof game - 1] = 0;
+            if ((s1 = strrchr(game, '\\')) != NULL) { *s1 = 0; if ((s1 = strrchr(game, '\\')) != NULL) *s1 = 0; }
+            _snprintf(p, sizeof p, "%s\\postfx", game); CreateDirectoryA(p, NULL);
+            _snprintf(p, sizeof p, "%s\\postfx\\agcache", game); CreateDirectoryA(p, NULL);
+            _snprintf(g_cacheDir, sizeof g_cacheDir, "%s\\postfx\\agcache\\%s", game, nm); CreateDirectoryA(g_cacheDir, NULL);
+            if (GetFileAttributesA(g_cacheDir) == INVALID_FILE_ATTRIBUTES) { Log("cannot create %s: no cache files", g_cacheDir); g_cacheDir[0] = 0; } }
         for (k = 0; k < g_njobs; k++) for (s2 = 0; s2 < per; s2++) {
             const TileJob* J = &g_jobs[k]; C3hChunkInfo* in = &g_info[(size_t)k * per + s2]; int ci = (int)(s2 / g_cpt), cj = (int)(s2 % g_cpt), l; float cell = 0;
+            g_slotTile[(size_t)k * per + s2] = (uint32_t)k;
             in->tile_x = (int16_t)J->tx; in->tile_y = (int16_t)J->ty; in->cx = (uint16_t)(ci << SPLIT_DEPTH); in->cy = (uint16_t)(cj << SPLIT_DEPTH);
             in->min[0] = -g_tile * 0.5f + ci * cs; in->min[1] = -g_tile * 0.5f + cj * cs; in->min[2] = -1000.0f;   // height unknown until read
             in->max[0] = in->min[0] + cs; in->max[1] = in->min[1] + cs; in->max[2] = 9000.0f;
@@ -427,7 +541,13 @@ static int OpenLandscape(const char* dir, char* msg) {
                 else { cell = cell > 0 ? cell * 3.0f : (4.0f * in->err[l - 1] > 8.0f ? 4.0f * in->err[l - 1] : 8.0f); in->level[l] = -1; in->err[l] = cell * 0.5f; }
             }
         }
-        sprintf(msg, "%d tiles: read on demand (%u chunk slots, %d detail sets); %lu ms", g_njobs, g_nchunks, hasSets, (unsigned long)(GetTickCount() - t0));
+        g_lazy = 1;
+        for (k = 0; k < g_njobs; k++) cached += (uint32_t)LoadTileCache(k);   // tiles cut in an earlier flight: known at once
+        if (!worker) worker = CreateThread(NULL, 0, LazyWorker, NULL, 0, NULL);
+        sprintf(msg, "%d tiles: read on demand (%u base chunk slots, %u in all, %u used; %d detail sets; %u texture files, %u ids reserved); "
+                     "%u tiles from cache files in %s; memory for tiles without one %llu MB; %lu ms",
+                g_njobs, g_nbase, g_cap, g_nextExtra, hasSets, ntexf, g_texCap, cached, g_cacheDir[0] ? g_cacheDir : "(none)",
+                (unsigned long long)(g_lazyBudget >> 20), (unsigned long)(GetTickCount() - t0));
         return 0;
     }
     {   SYSTEM_INFO si; HANDLE th[8]; GetSystemInfo(&si);
@@ -451,29 +571,194 @@ static int OpenLandscape(const char* dir, char* msg) {
     return 0;
 }
 
-// Lazy mode: makes sure the tile of chunk slot c is read and cut; drops tiles nobody used for a while above LAZY_BUDGET.
-static void ReadTile(uint32_t c) {
-    uint32_t per = g_cpt * g_cpt, j = c / per, base = j * per, i, l; TileJob* J = &g_jobs[j]; uint64_t sum = 0; DWORD now = GetTickCount();
-    g_tileUse[j] = now;
-    if (g_tileState[j] == 2) return;
-    J->leaf = NULL; J->nleaf = J->cap = J->split = 0; memset(J->tris, 0, sizeof J->tris); memset(J->bytes, 0, sizeof J->bytes);
-    ProcessTile(J);
-    for (i = 0; i < per; i++) { C3hChunkInfo* in = &g_info[base + i]; memset(in->bytes, 0, sizeof in->bytes); memset(in->tris, 0, sizeof in->tris); }
-    for (i = 0; i < J->nleaf; i++) {
-        const Leaf* L = &J->leaf[i]; uint32_t s2 = (uint32_t)(L->gx >> SPLIT_DEPTH) * g_cpt + (uint32_t)(L->gy >> SPLIT_DEPTH);
-        if (s2 >= per) { for (l = 0; l < LODS; l++) free(L->cd.blob[l].p); continue; }
-        g_info[base + s2] = L->inf; g_chunks[base + s2] = L->cd;
-        for (l = 0; l < LODS; l++) sum += L->cd.blob[l].n;
+// ---- big landscapes: slots, cache files, background reading ----------------------------------------------------
+// Cache file of one tile: CacheHead, CacheLeaf[nleaf] (chunk info + offset of every LOD's answer), CacheTex[ntex] (the textures the
+// answers use; their texture fields hold indices into this table, mapped to the session's ids when served), then the answers.
+#define CACHE_MAGIC   0x43483343u                                 // 'C3HC'
+#define CACHE_VERSION 1u
+typedef struct { uint32_t magic, version, nsrc, nleaf, ntex, lods, splitDepth, cpt; uint64_t srcSize[LODS], srcTime[LODS]; } CacheHead;
+typedef struct { C3hChunkInfo inf; uint32_t span, pad; uint64_t off[LODS]; } CacheLeaf;
+typedef struct { char name[260]; uint8_t drop[LODS]; } CacheTex;
+
+static void CachePath(char* p, size_t n, int j) { _snprintf(p, n, "%s\\t%03d%03d.c3hc", g_cacheDir, g_jobs[j].tx, g_jobs[j].ty); }
+
+// Slots for the leaves of tile j (under g_tileLock): a leaf of a whole base chunk keeps its base slot, the pieces of a split one get
+// extra slots. The same tile always gives the same leaves, so a tile read again (or loaded from its cache) gets the same slots.
+static void AssignSlots(int j, const C3hChunkInfo* inf, const uint32_t* span, uint32_t n, uint32_t* slot) {
+    uint32_t per = g_cpt * g_cpt, i, nx = 0, e = 0;
+    for (i = 0; i < n; i++) if (span[i] != (1u << SPLIT_DEPTH)) nx++;
+    if (g_tileFirstExtra[j] == NO_SLOT) {
+        if (g_nextExtra + nx <= g_cap) { g_tileFirstExtra[j] = g_nextExtra; g_tileNExtra[j] = nx; g_nextExtra += nx; }
+        else { g_tileFirstExtra[j] = NO_SLOT - 1; g_tileNExtra[j] = 0; Log("tile %d %d: no free slots for %u pieces (%u in all): dense parts dropped", g_jobs[j].tx, g_jobs[j].ty, nx, g_cap); }
     }
-    free(J->leaf); J->leaf = NULL; J->nleaf = J->cap = 0;
-    g_tileState[j] = 2; g_tileBytes[j] = sum; g_lazyBytes += sum; g_tilesRead++;
-    while (g_lazyBytes > LAZY_BUDGET) {                          // least recently used tile, not touched for 20 s
-        int64_t best = -1; DWORD oldest = 0; int k;
-        for (k = 0; k < g_njobs; k++) if (g_tileState[k] == 2 && (uint32_t)k != j && now - g_tileUse[k] > 20000 && (best < 0 || now - g_tileUse[k] > oldest)) { best = k; oldest = now - g_tileUse[k]; }
+    for (i = 0; i < n; i++) {
+        if (span[i] == (1u << SPLIT_DEPTH)) slot[i] = (uint32_t)j * per + (uint32_t)(inf[i].cx >> SPLIT_DEPTH) * g_cpt + (uint32_t)(inf[i].cy >> SPLIT_DEPTH);
+        else slot[i] = e < g_tileNExtra[j] ? g_tileFirstExtra[j] + e++ : NO_SLOT;
+        if (slot[i] != NO_SLOT && slot[i] < g_cap) g_slotTile[slot[i]] = (uint32_t)j; else slot[i] = NO_SLOT;
+    }
+    for (i = (uint32_t)j * per; i < ((uint32_t)j + 1) * per; i++) { memset(g_info[i].bytes, 0, sizeof g_info[i].bytes); memset(g_info[i].tris, 0, sizeof g_info[i].tris); }
+}
+// all slots of tile j: base slots, then its extra slots
+static uint32_t TileSlots(int j, uint32_t* out) {
+    uint32_t per = g_cpt * g_cpt, n = 0, s;
+    for (s = (uint32_t)j * per; s < ((uint32_t)j + 1) * per; s++) out[n++] = s;
+    if (g_tileFirstExtra[j] < NO_SLOT - 1) for (s = g_tileFirstExtra[j]; s < g_tileFirstExtra[j] + g_tileNExtra[j]; s++) out[n++] = s;
+    return n;
+}
+
+// Loads tile j's chunk table from its cache file (OPEN); 0 = no valid cache file.
+static int LoadTileCache(int j) {
+    TileJob* J = &g_jobs[j]; char p[MAX_PATH * 2]; HANDLE h; CacheHead hd; CacheLeaf* cl = NULL; CacheTex* ct = NULL; DWORD got;
+    uint32_t i, l, *slot = NULL, *span = NULL; C3hChunkInfo* inf = NULL; int32_t* map = NULL; int ok = 0;
+    if (!g_cacheDir[0]) return 0;
+    CachePath(p, sizeof p, j);
+    h = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    if (!ReadFile(h, &hd, sizeof hd, &got, NULL) || got != sizeof hd || hd.magic != CACHE_MAGIC || hd.version != CACHE_VERSION || hd.lods != LODS
+        || hd.splitDepth != SPLIT_DEPTH || hd.cpt != g_cpt || hd.nsrc != (uint32_t)J->nsrc0 || hd.nleaf > 65536 || hd.ntex > 1000000
+        || memcmp(hd.srcSize, J->srcSize, sizeof hd.srcSize) || memcmp(hd.srcTime, J->srcTime, sizeof hd.srcTime)) {
+        CloseHandle(h); Log("tile %d %d: cache file out of date, will be made again", J->tx, J->ty); return 0;
+    }
+    cl = malloc((size_t)hd.nleaf * sizeof *cl + 1); ct = malloc((size_t)hd.ntex * sizeof *ct + 1);
+    if (!ReadFile(h, cl, (DWORD)(hd.nleaf * sizeof *cl), &got, NULL) || got != hd.nleaf * sizeof *cl
+        || !ReadFile(h, ct, (DWORD)(hd.ntex * sizeof *ct), &got, NULL) || got != hd.ntex * sizeof *ct) goto done;
+    map = malloc((size_t)hd.ntex * 4 + 4);
+    for (i = 0; i < hd.ntex; i++) {
+        int any = 0; ct[i].name[259] = 0; map[i] = -1;
+        for (l = 0; l < LODS; l++) if (ct[i].drop[l] != 0xff) { map[i] = TexId(ct[i].name, (int)l, ct[i].drop[l]); any = 1; }
+        if (!any) map[i] = TexId(ct[i].name, 0, -1);
+    }
+    slot = malloc((size_t)hd.nleaf * 4 + 4); span = malloc((size_t)hd.nleaf * 4 + 4); inf = malloc((size_t)hd.nleaf * sizeof *inf + 1);
+    for (i = 0; i < hd.nleaf; i++) { inf[i] = cl[i].inf; span[i] = cl[i].span; }
+    EnterCriticalSection(&g_tileLock);
+    AssignSlots(j, inf, span, hd.nleaf, slot);
+    for (i = 0; i < hd.nleaf; i++) if (slot[i] != NO_SLOT) { g_info[slot[i]] = cl[i].inf; for (l = 0; l < LODS; l++) g_off[(size_t)slot[i] * LODS + l] = cl[i].off[l]; }
+    g_tileFile[j] = h; g_tileTexMap[j] = map; g_tileNTex[j] = hd.ntex; map = NULL; h = NULL;
+    g_tileSent[j] = 1; g_tileState[j] = 2; g_tilesCached++;
+    LeaveCriticalSection(&g_tileLock);
+    ok = 1;
+done:
+    if (h) CloseHandle(h);
+    free(cl); free(ct); free(map); free(slot); free(span); free(inf);
+    return ok;
+}
+
+// Writes tile j's freshly cut chunks to its cache file, then serves them from there and frees them (worker thread).
+static int WriteTileCache(int j, const Leaf* lf, const uint32_t* slot, uint32_t n) {
+    TileJob* J = &g_jobs[j]; char p[MAX_PATH * 2], tmp[MAX_PATH * 2]; HANDLE h, hr; CacheHead hd; CacheLeaf* cl; CacheTex* ct; DWORD w;
+    int32_t* loc; int32_t* gl = NULL; uint32_t ntex = 0, i, l, k; uint64_t off; int ok = 1; uint8_t* buf = NULL; size_t bufCap = 0; DWORD t0 = GetTickCount();
+    if (!g_cacheDir[0]) return 0;
+    loc = malloc((size_t)g_texCap * 4 + 4); memset(loc, 0xff, (size_t)g_texCap * 4 + 4);
+    for (i = 0; i < n; i++) for (l = 0; l < LODS; l++) if (lf[i].cd.blob[l].n) {
+        const C3hChunk* c = (const C3hChunk*)lf[i].cd.blob[l].p; const C3hPart* pt = (const C3hPart*)(c + 1);
+        for (k = 0; k < c->n_parts; k++) { int t = pt[k].texture; if (t >= 0 && (uint32_t)t < g_texCap && loc[t] < 0) { loc[t] = (int32_t)ntex; gl = realloc(gl, (ntex + 1) * 4); gl[ntex++] = t; } }
+    }
+    ct = calloc(ntex + 1, sizeof *ct);
+    for (k = 0; k < ntex; k++) { strncpy(ct[k].name, g_tex[gl[k]], 259); memcpy(ct[k].drop, g_texDrop[gl[k]], LODS); }
+    cl = calloc(n + 1, sizeof *cl);
+    off = sizeof hd + (uint64_t)n * sizeof *cl + (uint64_t)ntex * sizeof *ct;
+    for (i = 0; i < n; i++) {
+        cl[i].inf = lf[i].inf; cl[i].span = (uint32_t)lf[i].span;
+        for (l = 0; l < LODS; l++) { cl[i].inf.bytes[l] = (uint32_t)lf[i].cd.blob[l].n; if (lf[i].cd.blob[l].n) { cl[i].off[l] = off; off += lf[i].cd.blob[l].n; } }
+    }
+    memset(&hd, 0, sizeof hd);
+    hd.magic = CACHE_MAGIC; hd.version = CACHE_VERSION; hd.nsrc = (uint32_t)J->nsrc0; hd.nleaf = n; hd.ntex = ntex; hd.lods = LODS; hd.splitDepth = SPLIT_DEPTH; hd.cpt = g_cpt;
+    memcpy(hd.srcSize, J->srcSize, sizeof hd.srcSize); memcpy(hd.srcTime, J->srcTime, sizeof hd.srcTime);
+    CachePath(p, sizeof p, j); _snprintf(tmp, sizeof tmp, "%s.tmp", p);
+    h = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (h == INVALID_HANDLE_VALUE) { Log("tile %d %d: cannot write the cache file %s (%lu): chunks stay in memory", J->tx, J->ty, tmp, GetLastError()); free(loc); free(gl); free(ct); free(cl); return 0; }
+    LowIoPriority(h);
+    ok = WriteFile(h, &hd, sizeof hd, &w, NULL) && w == sizeof hd && WriteFile(h, cl, (DWORD)(n * sizeof *cl), &w, NULL) && w == n * sizeof *cl
+      && WriteFile(h, ct, (DWORD)(ntex * sizeof *ct), &w, NULL) && w == ntex * sizeof *ct;
+    for (i = 0; ok && i < n; i++) for (l = 0; ok && l < LODS; l++) if (lf[i].cd.blob[l].n) {   // answers with texture fields as cache indices
+        size_t sz = lf[i].cd.blob[l].n; C3hChunk* c; C3hPart* pt;
+        if (sz > bufCap) { free(buf); bufCap = sz; buf = malloc(bufCap); }
+        memcpy(buf, lf[i].cd.blob[l].p, sz); c = (C3hChunk*)buf; pt = (C3hPart*)(c + 1);
+        for (k = 0; k < c->n_parts; k++) if (pt[k].texture >= 0) pt[k].texture = (uint32_t)pt[k].texture < g_texCap ? loc[pt[k].texture] : -1;
+        ok = WriteFile(h, buf, (DWORD)sz, &w, NULL) && w == sz;
+    }
+    CloseHandle(h); free(buf); free(loc); free(ct);
+    if (!ok || !MoveFileExA(tmp, p, MOVEFILE_REPLACE_EXISTING)) {
+        Log("tile %d %d: writing the cache file failed (%lu, disk full?): chunks stay in memory", J->tx, J->ty, GetLastError()); DeleteFileA(tmp); free(gl); free(cl); return 0;
+    }
+    hr = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
+    if (hr == INVALID_HANDLE_VALUE) { free(gl); free(cl); return 0; }
+    EnterCriticalSection(&g_tileLock);                           // from now on served from the file
+    for (i = 0; i < n; i++) if (slot[i] != NO_SLOT) for (l = 0; l < LODS; l++) {
+        Buf* b = &g_chunks[slot[i]].blob[l];
+        g_off[(size_t)slot[i] * LODS + l] = cl[i].off[l];
+        free(b->p); b->p = NULL; b->n = 0;
+    }
+    g_tileFile[j] = hr; g_tileTexMap[j] = gl; g_tileNTex[j] = ntex;
+    g_lazyBytes -= g_tileBytes[j]; g_tileBytes[j] = 0; g_tilesCached++;
+    LeaveCriticalSection(&g_tileLock);
+    Log("tile %d %d: cache file written (%.0f MB, %u textures, %lu ms)", J->tx, J->ty, off / 1048576.0, ntex, GetTickCount() - t0);
+    free(cl);
+    return 1;
+}
+
+// Tiles whose chunks are only in memory (no cache file) and that nobody used for 20 s go above g_lazyBudget.
+static void DropTiles(int keep) {
+    DWORD now = GetTickCount(); uint32_t* sl = malloc(((size_t)g_cpt * g_cpt + 65536) * 4);
+    EnterCriticalSection(&g_tileLock);
+    while (g_lazyBytes > g_lazyBudget) {
+        int k, best = -1; DWORD oldest = 0; uint32_t i, n, l;
+        for (k = 0; k < g_njobs; k++) if (g_tileState[k] == 2 && !g_tileFile[k] && k != keep && now - g_tileUse[k] > 20000 && (best < 0 || now - g_tileUse[k] > oldest)) { best = k; oldest = now - g_tileUse[k]; }
         if (best < 0) break;
-        for (i = (uint32_t)best * per; i < ((uint32_t)best + 1) * per; i++) for (l = 0; l < LODS; l++) { free(g_chunks[i].blob[l].p); g_chunks[i].blob[l].p = NULL; g_chunks[i].blob[l].n = 0; }
+        n = TileSlots(best, sl);
+        for (i = 0; i < n; i++) for (l = 0; l < LODS; l++) { Buf* b = &g_chunks[sl[i]].blob[l]; free(b->p); b->p = NULL; b->n = 0; }
         g_lazyBytes -= g_tileBytes[best]; g_tileBytes[best] = 0; g_tileState[best] = 0; g_tilesDropped++;
     }
+    LeaveCriticalSection(&g_tileLock);
+    free(sl);
+}
+
+// Reads and cuts tile j (worker thread), publishes its chunks, then writes its cache file.
+static void ReadTile(int j) {
+    TileJob* J = &g_jobs[j]; uint32_t i, l, n, *slot, *span, dropped = 0; C3hChunkInfo* inf; uint64_t sum = 0;
+    J->leaf = NULL; J->nleaf = J->cap = J->split = 0; memset(J->tris, 0, sizeof J->tris); memset(J->bytes, 0, sizeof J->bytes); J->nsrc = J->nsrc0;
+    ProcessTile(J);
+    n = J->nleaf; slot = malloc((size_t)n * 4 + 4); span = malloc((size_t)n * 4 + 4); inf = malloc((size_t)n * sizeof *inf + 1);
+    for (i = 0; i < n; i++) { inf[i] = J->leaf[i].inf; span[i] = (uint32_t)J->leaf[i].span; }
+    EnterCriticalSection(&g_tileLock);
+    AssignSlots(j, inf, span, n, slot);
+    for (i = 0; i < n; i++) {
+        Leaf* L = &J->leaf[i];
+        if (slot[i] == NO_SLOT) { for (l = 0; l < LODS; l++) free(L->cd.blob[l].p); memset(&L->cd, 0, sizeof L->cd); dropped++; continue; }
+        g_info[slot[i]] = L->inf; g_chunks[slot[i]] = L->cd;
+        for (l = 0; l < LODS; l++) { g_off[(size_t)slot[i] * LODS + l] = 0; sum += L->cd.blob[l].n; }
+    }
+    g_tileBytes[j] = sum; g_lazyBytes += sum; g_tilesRead++;
+    MemoryBarrier(); g_tileState[j] = 2;
+    LeaveCriticalSection(&g_tileLock);
+    if (dropped) Log("tile %d %d: %u pieces dropped (no free slots)", J->tx, J->ty, dropped);
+    if (n) WriteTileCache(j, J->leaf, slot, n);
+    free(J->leaf); J->leaf = NULL; J->nleaf = J->cap = 0;
+    free(slot); free(span); free(inf);
+    DropTiles(j);
+}
+
+// Background reader: the wanted tile nearest to the camera first; tiles nobody asked for in 10 s are forgotten.
+static DWORD WINAPI LazyWorker(LPVOID unused) {
+    (void)unused;
+    for (;;) {
+        WaitForSingleObject(g_workEv, 1000);
+        for (;;) {
+            int j = -1, k; float bd = 1e30f; DWORD now = GetTickCount();
+            EnterCriticalSection(&g_tileLock);
+            for (k = 0; k < g_njobs && g_lazy; k++) if (g_tileState[k] == 1) {
+                if (now - g_tileReq[k] > 10000) { g_tileState[k] = 0; continue; }
+                if (g_tileDist[k] < bd) { bd = g_tileDist[k]; j = k; }
+            }
+            if (j >= 0) { g_tileState[j] = 3; g_busyTile = j; }
+            LeaveCriticalSection(&g_tileLock);
+            if (j < 0) break;
+            Log("tile %d %d: reading (wanted at %.0f m)", g_jobs[j].tx, g_jobs[j].ty, bd);
+            ReadTile(j);
+            g_busyTile = -1;
+        }
+    }
+    return 0;
 }
 
 // Some native autogen textures are PNG files named .dds (the game's loader takes both). They become an uncompressed 32-bit DDS
@@ -638,6 +923,16 @@ static int GenMips(Buf* f, int* outMips) {
     return 1;
 }
 
+// Texture files stay in memory up to TEX_CACHE bytes (a photo-scenery landscape has GBs of them); the least recently used go first.
+static void TexEvict(int keep) {
+    while (g_texCacheBytes > TEX_CACHE) {
+        uint32_t i, n = g_ntex; int best = -1; DWORD oldest = 0, now = GetTickCount();
+        for (i = 0; i < n; i++) if ((int)i != keep && g_texfile[i].p && (best < 0 || now - g_texLast[i] > oldest)) { best = (int)i; oldest = now - g_texLast[i]; }
+        if (best < 0) break;
+        g_texCacheBytes -= g_texfile[best].n; free(g_texfile[best].p); g_texfile[best].p = NULL; g_texfile[best].n = 0; g_texEvicted++;
+    }
+}
+
 // DDS with the first <drop> mip levels removed (DXT1/3/5 or 32-bit uncompressed, no DX10 header).
 static size_t MakeTexture(uint8_t* dst, size_t cap, int id, int drop, char* msg) {
     Buf* f; uint32_t hgt, wid, mips, pfFlags, fourcc, bits; size_t off = 128, sz; int bs = 0, i;
@@ -652,7 +947,10 @@ static size_t MakeTexture(uint8_t* dst, size_t cap, int id, int drop, char* msg)
             int nm = 0; DWORD t0 = GetTickCount();
             if (GenMips(f, &nm)) Log("TEXTURE %d: %s had no mip levels: %d generated (%lu ms)", id, g_tex[id], nm, GetTickCount() - t0);
         }
+        g_texCacheBytes += f->n;
+        TexEvict(id);
     }
+    g_texLast[id] = GetTickCount();
     if (f->n < 128 || memcmp(f->p, "DDS ", 4)) { sprintf(msg, "not a DDS: %s", g_tex[id]); return 0; }
     memcpy(&hgt, f->p + 12, 4); memcpy(&wid, f->p + 16, 4); memcpy(&mips, f->p + 28, 4);
     memcpy(&pfFlags, f->p + 80, 4); memcpy(&fourcc, f->p + 84, 4); memcpy(&bits, f->p + 88, 4);
@@ -674,6 +972,40 @@ static size_t MakeTexture(uint8_t* dst, size_t cap, int id, int drop, char* msg)
     return sz;
 }
 
+// CHUNK request on a big landscape: never waits for a tile to be read (that is the worker's job, nearest wanted tile first).
+static void ServeLazy(C3hHeader* hd, uint8_t* arena, uint32_t c, int l) {
+    uint32_t j; DWORD now = GetTickCount(); float d = hd->req_arg[2] > 0 ? (float)hd->req_arg[2] : 0.0f; LONG st;
+    if (c >= g_cap || (j = g_slotTile[c]) == NO_SLOT) { hd->status = -1; sprintf(hd->resp_msg, "chunk %u: no such slot", c); return; }
+    EnterCriticalSection(&g_tileLock);
+    g_tileUse[j] = now;
+    if (now - g_tileReq[j] > 1000 || d < g_tileDist[j]) g_tileDist[j] = d;           // nearest request of the last second
+    g_tileReq[j] = now;
+    st = g_tileState[j];
+    if (st != 2) {                                                                  // not read yet: wanted (worker), ask again later
+        if (st == 0) { g_tileState[j] = 1; SetEvent(g_workEv); }
+        hd->status = C3H_ST_PENDING;
+    } else if (!g_tileSent[j]) {                                                    // first answer after reading: the tile's chunks
+        C3hLayout* lay = (C3hLayout*)arena; C3hLayoutEntry* e = (C3hLayoutEntry*)(lay + 1); uint32_t* sl = malloc(((size_t)g_cpt * g_cpt + g_tileNExtra[j] + 1) * 4), n, i;
+        n = TileSlots((int)j, sl);
+        for (i = 0; i < n; i++) { e[i].index = sl[i]; e[i].info = g_info[sl[i]]; }
+        lay->n = n; hd->resp_size = (uint32_t)(sizeof *lay + (size_t)n * sizeof *e); hd->status = C3H_ST_LAYOUT;
+        g_tileSent[j] = 1; free(sl);
+    } else if (g_chunks[c].blob[l].n) {                                             // in memory
+        memcpy(arena, g_chunks[c].blob[l].p, g_chunks[c].blob[l].n); hd->resp_size = (uint32_t)g_chunks[c].blob[l].n;
+    } else if (g_off[(size_t)c * LODS + l] && g_tileFile[j]) {                      // in the tile's cache file
+        uint32_t n = g_info[c].bytes[l]; DWORD got = 0; OVERLAPPED o; uint64_t off = g_off[(size_t)c * LODS + l];
+        memset(&o, 0, sizeof o); o.Offset = (DWORD)off; o.OffsetHigh = (DWORD)(off >> 32);
+        if (n > hd->arena_size || !ReadFile(g_tileFile[j], arena, n, &got, &o) || got != n) {
+            hd->status = -1; sprintf(hd->resp_msg, "chunk %u lod %d: cannot read %u bytes from the cache file (%lu)", c, l, n, GetLastError());
+        } else {
+            C3hChunk* h = (C3hChunk*)arena; C3hPart* p = (C3hPart*)(h + 1); uint32_t k;
+            for (k = 0; k < h->n_parts; k++) if (p[k].texture >= 0) p[k].texture = (uint32_t)p[k].texture < g_tileNTex[j] ? g_tileTexMap[j][p[k].texture] : -1;
+            hd->resp_size = n; g_cacheHits++;
+        }
+    } else hd->status = C3H_ST_EMPTY;
+    LeaveCriticalSection(&g_tileLock);
+}
+
 int main(int argc, char** argv) {
     DWORD pid = 0; char name[64], logp[MAX_PATH] = ""; int i;
     HANDLE map, evReq, evDone, game; C3hHeader* hd; uint8_t* arena;
@@ -682,7 +1014,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--log")) strncpy(logp, argv[++i], sizeof logp - 1);
     }
     if (logp[0]) g_log = fopen(logp, "w");
-    InitializeCriticalSection(&g_texLock);
+    InitializeCriticalSection(&g_texLock); InitializeCriticalSection(&g_tileLock); g_workEv = CreateEventA(NULL, FALSE, FALSE, NULL);
     Log("c3helper %s, 64-bit=%d, pid arg %lu", __DATE__, (int)(sizeof(void*) == 8), (unsigned long)pid);
     if (!pid) { Log("no --pid"); return 2; }
     _snprintf(name, sizeof name, "Local\\c3h_%lu_shm", (unsigned long)pid);  map = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name);
@@ -709,19 +1041,20 @@ int main(int argc, char** argv) {
             Log("OPEN %s", dir);
             hd->status = OpenLandscape(dir, hd->resp_msg);
             if (hd->status == 0) {
-                C3hLandscape L; size_t need = sizeof L + (size_t)g_nchunks * sizeof(C3hChunkInfo);
+                C3hLandscape L; uint32_t nc = g_lazy ? g_nextExtra : g_nchunks; size_t need = sizeof L + (size_t)nc * sizeof(C3hChunkInfo);
                 memset(&L, 0, sizeof L);
-                L.tiles_x = g_tx; L.tiles_y = g_ty; L.tile_size = g_tile; L.chunks_per_tile = g_cpt; L.n_chunks = g_nchunks; L.n_textures = g_lazy ? LAZY_MAX_TEX : g_ntex;
+                L.tiles_x = g_tx; L.tiles_y = g_ty; L.tile_size = g_tile; L.chunks_per_tile = g_cpt; L.n_chunks = nc; L.n_textures = g_lazy ? g_texCap : g_ntex;
                 L.n_lods = LODS; L.lod_cell[0] = 0; L.lod_cell[1] = 8; L.lod_cell[2] = 24; L.lod_cell[3] = 72;   // typical (per tile it varies)
+                L.max_chunks = g_lazy ? g_cap : g_nchunks;
                 if (need > hd->arena_size) { hd->status = -1; sprintf(hd->resp_msg, "chunk table too large"); }
-                else { memcpy(arena, &L, sizeof L); memcpy(arena + sizeof L, g_info, (size_t)g_nchunks * sizeof(C3hChunkInfo)); hd->resp_size = (uint32_t)need; }
+                else { EnterCriticalSection(&g_tileLock); memcpy(arena, &L, sizeof L); memcpy(arena + sizeof L, g_info, (size_t)nc * sizeof(C3hChunkInfo)); LeaveCriticalSection(&g_tileLock); hd->resp_size = (uint32_t)need; }
             }
             Log("OPEN -> %d: %s", hd->status, hd->resp_msg);
             break; }
         case C3H_REQ_CHUNK: {
             int c = hd->req_arg[0], l = hd->req_arg[1];
             if (c < 0 || (uint32_t)c >= g_nchunks || l < 0 || l >= LODS) { hd->status = -1; sprintf(hd->resp_msg, "bad chunk %d lod %d", c, l); break; }
-            if (g_lazy) ReadTile((uint32_t)c);
+            if (g_lazy) { ServeLazy(hd, arena, (uint32_t)c, l); break; }
             if (!g_chunks[c].blob[l].n) { hd->status = 1; break; }
             memcpy(arena, g_chunks[c].blob[l].p, g_chunks[c].blob[l].n); hd->resp_size = (uint32_t)g_chunks[c].blob[l].n;
             break; }
@@ -734,7 +1067,9 @@ int main(int argc, char** argv) {
             hd->resp_size = (uint32_t)n;
             break; }
         case C3H_REQ_STATS: {
-            sprintf(hd->resp_msg, "chunks %u textures %u; lazy %d: tiles read %u dropped %u, %llu MB held", g_nchunks, g_ntex, g_lazy, g_tilesRead, g_tilesDropped, (unsigned long long)(g_lazyBytes >> 20));
+            sprintf(hd->resp_msg, "chunks %u textures %u (files held %llu MB, %u let go); lazy %d: slots used %u of %u, tiles read %u, from cache files %u (%u answers), dropped %u, %llu MB held, reading tile %d",
+                    g_lazy ? g_nextExtra : g_nchunks, g_ntex, (unsigned long long)(g_texCacheBytes >> 20), g_texEvicted, g_lazy, g_nextExtra, g_cap,
+                    g_tilesRead, g_tilesCached, g_cacheHits, g_tilesDropped, (unsigned long long)(g_lazyBytes >> 20), g_busyTile);
             break; }
         case C3H_REQ_QUIT:
             Log("QUIT");
