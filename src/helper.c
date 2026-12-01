@@ -168,6 +168,19 @@ static char       g_cacheDir[MAX_PATH];
 static DWORD*     g_blobUse;                                      // [slot * LODS]: last time the answer in memory was served or loaded
 static HANDLE*    g_tileFileBg;                                   // the worker's own handle of a cache file (low I/O priority)
 static C3hPrefetchItem* g_pref; static uint32_t g_npref; static volatile LONG g_prefGen; static CRITICAL_SECTION g_prefLock;
+// cache files: coarse part (g_tileFile) and fine part (g_tileFine) of every tile, what the disk holds, the clean-up rules
+static HANDLE*    g_tileFine; static HANDLE* g_tileFineBg;        // fine cache file (NULL = none: not cut yet, or deleted far away)
+static uint32_t*  g_tileFineMask;                                 // the tile's fine LODs (level 19 and finer), stored in the fine file
+static volatile LONG* g_fineState;                                // 0 = fine part not there, 3 = being cut again, 2 = there
+static DWORD*     g_fineWant; static float* g_fineDist;           // a fine answer was wanted while not there: when, how far
+static uint64_t*  g_tileDiskBytes; static uint64_t* g_tileFineBytes;
+static uint64_t   g_diskThis, g_diskOthers; static unsigned g_delFine, g_delAll, g_delOther, g_finePending;
+static float      g_fineKm = 30.0f, g_keepKm = 60.0f, g_capGb = 200.0f, g_minFreeGb = 20.0f;   // <game>\postfx\agstream.txt cache_*
+static double     g_needR = 17000.0;                              // what the mod may want (view range + look-ahead), from PREFETCH
+static volatile LONG g_camKnown; static volatile double g_camX, g_camY;   // camera (world, x west / y north), from PREFETCH
+static char       g_gameDir[MAX_PATH];
+typedef struct { char name[MAX_PATH]; uint64_t bytes; FILETIME used; } OtherLs;   // cache folders of the other landscapes
+static OtherLs*   g_others; static int g_nothers;
 
 static uint32_t NameHash(const char* s) { uint32_t h = 2166136261u; for (; *s; s++) { unsigned c = (unsigned char)*s; if (c >= 'A' && c <= 'Z') c += 32; h = (h ^ c) * 16777619u; } return h; }
 static void TexArrays(uint32_t cap) {                             // (re)allocates the per-texture arrays for cap entries
@@ -452,6 +465,9 @@ static int LoadTileCache(int j);
 static DWORD WINAPI LazyWorker(LPVOID unused);
 static int TexEnsure(int id, int low, char* msg);
 static void TexEvict(int keep, uint64_t limit);
+static void CloseH(HANDLE* h);
+static void CacheHousekeeping(const char* game, const char* name);
+static void CacheFolderClean(void);
 static DWORD WINAPI TileWorker(LPVOID unused) {
     (void)unused;
     for (;;) { LONG k = InterlockedIncrement(&g_nextJob) - 1; if (k >= g_njobs) return 0; ProcessTile(&g_jobs[k]); }
@@ -466,8 +482,12 @@ static int OpenLandscape(const char* dir, char* msg) {
       g_lazy = 0; while (g_busyTile >= 0 || g_aheadBusy) Sleep(50); // the background worker finishes its tile first
       for (i = 0; i < g_nchunks; i++) for (l = 0; l < LODS; l++) free(g_chunks[i].blob[l].p);
       for (i = 0; i < g_ntex; i++) free(g_texfile[i].p);
-      for (k = 0; g_tileFile && k < g_njobs; k++) { if (g_tileFile[k]) CloseHandle(g_tileFile[k]); if (g_tileFileBg[k]) CloseHandle(g_tileFileBg[k]); free(g_tileTexMap[k]); }
+      for (k = 0; g_tileFile && k < g_njobs; k++) {
+          CloseH(&g_tileFile[k]); CloseH(&g_tileFileBg[k]); CloseH(&g_tileFine[k]); CloseH(&g_tileFineBg[k]); free(g_tileTexMap[k]); }
       free(g_blobUse); free(g_tileFileBg); g_blobUse = NULL; g_tileFileBg = NULL; g_ramChunks = 0;
+      free(g_tileFine); free(g_tileFineBg); free(g_tileFineMask); free((void*)g_fineState); free(g_fineWant); free(g_fineDist); free(g_tileDiskBytes); free(g_tileFineBytes);
+      g_tileFine = g_tileFineBg = NULL; g_tileFineMask = NULL; g_fineState = NULL; g_fineWant = NULL; g_fineDist = NULL; g_tileDiskBytes = g_tileFineBytes = NULL;
+      free(g_others); g_others = NULL; g_nothers = 0; g_diskThis = g_diskOthers = 0; g_camKnown = 0;
       EnterCriticalSection(&g_prefLock); g_npref = 0; g_prefGen++; LeaveCriticalSection(&g_prefLock);
       free(g_chunks); free(g_info); free(g_tex); free(g_texfile); free(g_texDrop); free(g_texLast); free(g_texHash);
       g_chunks = NULL; g_info = NULL; g_tex = NULL; g_texfile = NULL; g_texDrop = NULL; g_texLast = NULL; g_texHash = NULL;
@@ -530,6 +550,10 @@ static int OpenLandscape(const char* dir, char* msg) {
         g_tileBytes = calloc((size_t)g_njobs + 1, sizeof *g_tileBytes); g_tileSent = calloc((size_t)g_njobs + 1, 1);
         g_tileFirstExtra = malloc(((size_t)g_njobs + 1) * 4); memset(g_tileFirstExtra, 0xff, ((size_t)g_njobs + 1) * 4); g_tileNExtra = calloc((size_t)g_njobs + 1, 4);
         g_blobUse = calloc((size_t)(g_cap + 1) * LODS, sizeof *g_blobUse); g_tileFileBg = calloc((size_t)g_njobs + 1, sizeof *g_tileFileBg);
+        g_tileFine = calloc((size_t)g_njobs + 1, sizeof *g_tileFine); g_tileFineBg = calloc((size_t)g_njobs + 1, sizeof *g_tileFineBg);
+        g_tileFineMask = calloc((size_t)g_njobs + 1, 4); g_fineState = calloc((size_t)g_njobs + 1, sizeof *g_fineState);
+        g_fineWant = calloc((size_t)g_njobs + 1, sizeof *g_fineWant); g_fineDist = calloc((size_t)g_njobs + 1, sizeof *g_fineDist);
+        g_tileDiskBytes = calloc((size_t)g_njobs + 1, 8); g_tileFineBytes = calloc((size_t)g_njobs + 1, 8);
         g_tileFile = calloc((size_t)g_njobs + 1, sizeof *g_tileFile); g_tileTexMap = calloc((size_t)g_njobs + 1, sizeof *g_tileTexMap); g_tileNTex = calloc((size_t)g_njobs + 1, 4);
         // texture ids: as many as there are texture files (the mod reserves this many), plus spare
         _snprintf(p, sizeof p, "%s\\Autogen", dir); ntexf = CountTextureFiles(p, 0);
@@ -556,7 +580,8 @@ static int OpenLandscape(const char* dir, char* msg) {
             _snprintf(p, sizeof p, "%s\\postfx", game); CreateDirectoryA(p, NULL);
             _snprintf(p, sizeof p, "%s\\postfx\\agcache", game); CreateDirectoryA(p, NULL);
             _snprintf(g_cacheDir, sizeof g_cacheDir, "%s\\postfx\\agcache\\%s", game, nm); CreateDirectoryA(g_cacheDir, NULL);
-            if (GetFileAttributesA(g_cacheDir) == INVALID_FILE_ATTRIBUTES) { Log("cannot create %s: no cache files", g_cacheDir); g_cacheDir[0] = 0; } }
+            if (GetFileAttributesA(g_cacheDir) == INVALID_FILE_ATTRIBUTES) { Log("cannot create %s: no cache files", g_cacheDir); g_cacheDir[0] = 0; }
+            else CacheHousekeeping(game, nm); }                   // settings, other landscapes' caches (sizes, gone ones deleted)
         for (k = 0; k < g_njobs; k++) for (s2 = 0; s2 < per; s2++) {
             const TileJob* J = &g_jobs[k]; C3hChunkInfo* in = &g_info[(size_t)k * per + s2]; int ci = (int)(s2 / g_cpt), cj = (int)(s2 % g_cpt), l; float cell = 0;
             g_slotTile[(size_t)k * per + s2] = (uint32_t)k;
@@ -571,10 +596,13 @@ static int OpenLandscape(const char* dir, char* msg) {
         }
         g_lazy = 1;
         for (k = 0; k < g_njobs; k++) cached += (uint32_t)LoadTileCache(k);   // tiles cut in an earlier flight: known at once
+        if (g_cacheDir[0]) CacheFolderClean();                    // files of this landscape that belong to no tile (any more)
         if (!worker) worker = CreateThread(NULL, 0, LazyWorker, NULL, 0, NULL);
-        sprintf(msg, "%d tiles: read on demand (%u base chunk slots, %u in all, %u used; %d detail sets; %u texture files, %u ids reserved); "
-                     "%u tiles from cache files in %s; memory for tiles without one %llu MB; %lu ms",
+        snprintf(msg, 500, "%d tiles: read on demand (%u base chunk slots, %u in all, %u used; %d detail sets; %u texture files, %u ids reserved); "
+                     "%u tiles from cache files in %s (%.1f GB, other landscapes %.1f GB in %d folders; fine parts deleted beyond %.0f km, all beyond %.0f km, "
+                     "at most %.0f GB, at least %.0f GB free); memory for tiles without one %llu MB; %lu ms",
                 g_njobs, g_nbase, g_cap, g_nextExtra, hasSets, ntexf, g_texCap, cached, g_cacheDir[0] ? g_cacheDir : "(none)",
+                g_diskThis / 1073741824.0, g_diskOthers / 1073741824.0, g_nothers, g_fineKm, g_keepKm, g_capGb, g_minFreeGb,
                 (unsigned long long)(g_lazyBudget >> 20), (unsigned long)(GetTickCount() - t0));
         return 0;
     }
@@ -600,15 +628,46 @@ static int OpenLandscape(const char* dir, char* msg) {
 }
 
 // ---- big landscapes: slots, cache files, background reading ----------------------------------------------------
-// Cache file of one tile: CacheHead, CacheLeaf[nleaf] (chunk info + offset of every LOD's answer), CacheTex[ntex] (the textures the
-// answers use; their texture fields hold indices into this table, mapped to the session's ids when served), then the answers.
+// A cut tile is kept in two cache files in g_cacheDir: tXXXYYY.c3hc = CacheHead, CacheLeaf[nleaf] (chunk infos, offsets of the coarse
+// answers), CacheTex[ntex] (the textures all of the tile's answers use: their texture fields hold indices into this table, mapped to
+// the session's ids when served), then the coarse answers; tXXXYYY.fine = FineHead, uint64 off[nleaf * LODS], then the fine answers.
+// Fine = the LODs of 3D-tiles level 19 and finer (and full detail of unknown level): about 90 % of the bytes, shown only within a few
+// km. While flying, the fine file of a tile more than g_fineKm from the camera is deleted, both files beyond g_keepKm; when the camera
+// comes back the tile is cut again (the same chunks in the same slots). Last resorts: at most g_capGb for all landscapes together and
+// at least g_minFreeGb free on the disk (other landscapes, least recently flown first, then the tiles farthest from the camera go).
 #define CACHE_MAGIC   0x43483343u                                 // 'C3HC'
-#define CACHE_VERSION 1u
-typedef struct { uint32_t magic, version, nsrc, nleaf, ntex, lods, splitDepth, cpt; uint64_t srcSize[LODS], srcTime[LODS]; } CacheHead;
+#define FINE_MAGIC    0x46483343u                                 // 'C3HF'
+#define CACHE_VERSION 2u
+typedef struct { uint32_t magic, version, nsrc, nleaf, ntex, lods, splitDepth, cpt, fineMask, pad; uint64_t srcSize[LODS], srcTime[LODS]; } CacheHead;
 typedef struct { C3hChunkInfo inf; uint32_t span, pad; uint64_t off[LODS]; } CacheLeaf;
 typedef struct { char name[260]; uint8_t drop[LODS]; } CacheTex;
+typedef struct { uint32_t magic, version, nleaf, fineMask; uint64_t srcSize[LODS], srcTime[LODS]; } FineHead;   // then uint64_t off[nleaf * LODS]
 
 static void CachePath(char* p, size_t n, int j) { _snprintf(p, n, "%s\\t%03d%03d.c3hc", g_cacheDir, g_jobs[j].tx, g_jobs[j].ty); }
+static void FinePath(char* p, size_t n, int j) { _snprintf(p, n, "%s\\t%03d%03d.fine", g_cacheDir, g_jobs[j].tx, g_jobs[j].ty); }
+static uint32_t FineMaskOf(const C3hChunkInfo* in) { uint32_t m = 0; int l; for (l = 0; l < LODS; l++) if (in->level[l] >= 19 || in->level[l] == 0) m |= 1u << l; return m; }
+static int IsFine(int j, int l) { return (int)((g_tileFineMask[j] >> l) & 1); }
+static uint64_t FileSize(HANDLE h) { LARGE_INTEGER s; return GetFileSizeEx(h, &s) ? (uint64_t)s.QuadPart : 0; }
+static HANDLE OpenRead(const char* p, int low) {
+    HANDLE h = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    if (low) LowIoPriority(h);
+    return h;
+}
+static HANDLE CreateTmp(const char* p) {
+    HANDLE h = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    LowIoPriority(h);
+    return h;
+}
+static void CloseH(HANDLE* h) { if (*h) { CloseHandle(*h); *h = NULL; } }
+static volatile int g_writingTile = -1;                          // the tile whose cache files the worker is writing (never evicted meanwhile)
+static double TileDist(int j) {                                   // camera to the tile's square (2D, metres)
+    double T = g_tile, x0 = g_jobs[j].tx * T, y0 = g_jobs[j].ty * T, dx = 0, dy = 0, cx = g_camX, cy = g_camY;
+    if (cx < x0) dx = x0 - cx; else if (cx > x0 + T) dx = cx - x0 - T;
+    if (cy < y0) dy = y0 - cy; else if (cy > y0 + T) dy = cy - y0 - T;
+    return sqrt(dx * dx + dy * dy);
+}
 
 // Slots for the leaves of tile j (under g_tileLock): a leaf of a whole base chunk keeps its base slot, the pieces of a split one get
 // extra slots. The same tile always gives the same leaves, so a tile read again (or loaded from its cache) gets the same slots.
@@ -633,19 +692,164 @@ static uint32_t TileSlots(int j, uint32_t* out) {
     if (g_tileFirstExtra[j] < NO_SLOT - 1) for (s = g_tileFirstExtra[j]; s < g_tileFirstExtra[j] + g_tileNExtra[j]; s++) out[n++] = s;
     return n;
 }
+static uint32_t* TileSlotBuf(int j) { return malloc(((size_t)g_cpt * g_cpt + g_tileNExtra[j] + 1) * 4); }
+// lets go of the answer in memory of slot s, LOD l (under g_tileLock). With a copy in a cache file it was a cache entry, else the only copy.
+static void BlobFree(uint32_t s, int l) {
+    Buf* b = &g_chunks[s].blob[l]; uint32_t j = g_slotTile[s];
+    if (!b->p) return;
+    if (g_off[(size_t)s * LODS + l]) g_ramChunks -= b->n; else { g_lazyBytes -= b->n; if (j != NO_SLOT) g_tileBytes[j] -= b->n; }
+    free(b->p); b->p = NULL; b->n = 0;
+}
 
-// Loads tile j's chunk table from its cache file (OPEN); 0 = no valid cache file.
+// Deletes tile j's fine cache file (all = 0) or both files (all = 1) and lets go of those answers in memory (worker thread). The tile is
+// cut again when the camera comes back (all: the whole tile; else only its fine part is missing, the coarse part is still served).
+static void DeleteTileCache(int j, int all, double dist) {
+    char p[MAX_PATH * 2]; uint32_t* sl = TileSlotBuf(j); uint32_t n, i; int l; uint64_t freed = 0;
+    EnterCriticalSection(&g_tileLock);
+    n = TileSlots(j, sl);
+    for (i = 0; i < n; i++) for (l = 0; l < LODS; l++) if (all || IsFine(j, l)) { BlobFree(sl[i], l); g_off[(size_t)sl[i] * LODS + l] = 0; }
+    if (g_tileFine[j] || g_tileFineBytes[j]) {
+        CloseH(&g_tileFine[j]); CloseH(&g_tileFineBg[j]); FinePath(p, sizeof p, j); DeleteFileA(p);
+        freed += g_tileFineBytes[j]; g_diskThis -= g_tileFineBytes[j]; g_tileFineBytes[j] = 0;
+    }
+    g_fineState[j] = 0;
+    if (all) {
+        CloseH(&g_tileFile[j]); CloseH(&g_tileFileBg[j]); CachePath(p, sizeof p, j); DeleteFileA(p);
+        freed += g_tileDiskBytes[j]; g_diskThis -= g_tileDiskBytes[j]; g_tileDiskBytes[j] = 0;
+        free(g_tileTexMap[j]); g_tileTexMap[j] = NULL; g_tileNTex[j] = 0; g_tileState[j] = 0;
+    }
+    LeaveCriticalSection(&g_tileLock);
+    free(sl);
+    if (all) g_delAll++; else g_delFine++;
+    Log("tile %d %d: %s deleted (%.0f MB; %.1f km from the camera)", g_jobs[j].tx, g_jobs[j].ty, all ? "cache files" : "fine cache file", freed / 1048576.0, dist / 1000.0);
+}
+
+// Disk room for new cache files: at most g_capGb for all landscapes, at least g_minFreeGb free. Makes room if it can (worker thread):
+// first the other landscapes (least recently flown first), then the tiles of this one farthest from the camera, never one in view.
+static int EvictOtherLandscape(void) {
+    int i, best = -1; char p[MAX_PATH * 2], q[MAX_PATH * 2]; WIN32_FIND_DATAA fd; HANDLE h;
+    for (i = 0; i < g_nothers; i++) if (best < 0 || CompareFileTime(&g_others[i].used, &g_others[best].used) < 0) best = i;
+    if (best < 0) return 0;
+    _snprintf(p, sizeof p, "%s\\postfx\\agcache\\%s\\*", g_gameDir, g_others[best].name);
+    if ((h = FindFirstFileA(p, &fd)) != INVALID_HANDLE_VALUE) {
+        do if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) { _snprintf(q, sizeof q, "%s\\postfx\\agcache\\%s\\%s", g_gameDir, g_others[best].name, fd.cFileName); DeleteFileA(q); }
+        while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    _snprintf(p, sizeof p, "%s\\postfx\\agcache\\%s", g_gameDir, g_others[best].name); RemoveDirectoryA(p);
+    Log("disk: cache of landscape %s deleted (%.0f MB, least recently flown) to stay within the limits", g_others[best].name, g_others[best].bytes / 1048576.0);
+    g_diskOthers -= g_others[best].bytes; g_delOther++;
+    g_others[best] = g_others[--g_nothers];
+    return 1;
+}
+static int EvictFarthestTile(void) {
+    int j, best = -1; double bd = g_needR + 5000.0;               // never a tile within the view range (plus a margin)
+    if (!g_camKnown) return 0;
+    for (j = 0; j < g_njobs; j++) if (j != g_writingTile && g_tileState[j] == 2 && g_fineState[j] != 3 && (g_tileFile[j] || g_tileFine[j])) { double d = TileDist(j); if (d > bd) { bd = d; best = j; } }
+    if (best < 0) return 0;
+    DeleteTileCache(best, !g_tileFine[best], bd);                 // the fine part first
+    return 1;
+}
+static int DiskRoom(uint64_t need) {
+    for (;;) {
+        ULARGE_INTEGER fr; uint64_t freeB = GetDiskFreeSpaceExA(g_cacheDir, &fr, NULL, NULL) ? fr.QuadPart : ~0ull;
+        uint64_t cap = (uint64_t)((double)g_capGb * 1073741824.0), floorB = (uint64_t)((double)g_minFreeGb * 1073741824.0);
+        if (g_diskThis + g_diskOthers + need <= cap && freeB >= floorB + need) return 1;
+        if (EvictOtherLandscape() || EvictFarthestTile()) continue;
+        {   static int nl; if (nl++ < 10) Log("disk: no room for %.0f MB of cache files (cache %.0f MB of at most %.0f GB, %.0f MB free of at least %.0f GB): kept in memory only",
+                                               need / 1048576.0, (g_diskThis + g_diskOthers) / 1048576.0, g_capGb, freeB / 1048576.0, g_minFreeGb); }
+        return 0;
+    }
+}
+
+// Writes the answers of the LODs in lodMask (texture fields as cache indices through loc) to h.
+static int WriteBlobs(HANDLE h, const Leaf* lf, uint32_t n, uint32_t lodMask, const int32_t* loc, uint8_t** buf, size_t* cap) {
+    uint32_t i, l, k; DWORD w;
+    for (i = 0; i < n; i++) for (l = 0; l < LODS; l++) if (((lodMask >> l) & 1) && lf[i].cd.blob[l].n) {
+        size_t sz = lf[i].cd.blob[l].n; C3hChunk* c; C3hPart* pt;
+        if (sz > *cap) { free(*buf); *cap = sz; if (!(*buf = malloc(sz))) { *cap = 0; return 0; } }
+        memcpy(*buf, lf[i].cd.blob[l].p, sz); c = (C3hChunk*)*buf; pt = (C3hPart*)(c + 1);
+        for (k = 0; k < c->n_parts; k++) if (pt[k].texture >= 0) pt[k].texture = (uint32_t)pt[k].texture < g_texCap ? loc[pt[k].texture] : -1;
+        if (!WriteFile(h, *buf, (DWORD)sz, &w, NULL) || w != sz) return 0;
+    }
+    return 1;
+}
+
+// OPEN: the cache settings (cache_* in <game>\postfx\agstream.txt); the other landscapes' cache folders: deleted when the landscape is
+// gone, else counted (size, when last flown: their "lastused" file); this landscape is marked as flown now.
+static void CacheHousekeeping(const char* game, const char* name) {
+    char p[MAX_PATH * 2], q[MAX_PATH * 2], line[256]; FILE* f; WIN32_FIND_DATAA fd, fd2; HANDLE h, h2;
+    strncpy(g_gameDir, game, sizeof g_gameDir - 1);
+    _snprintf(p, sizeof p, "%s\\postfx\\agstream.txt", game);
+    if ((f = fopen(p, "r")) != NULL) {
+        while (fgets(line, sizeof line, f)) {
+            char k[32]; float v;
+            if (line[0] == '#' || sscanf(line, "%31s %f", k, &v) != 2) continue;
+            if (!_stricmp(k, "cache_fine_km") && v > 0) g_fineKm = v;
+            else if (!_stricmp(k, "cache_keep_km") && v > 0) g_keepKm = v;
+            else if (!_stricmp(k, "cache_gb") && v > 0) g_capGb = v;
+            else if (!_stricmp(k, "cache_min_free_gb") && v >= 0) g_minFreeGb = v;
+        }
+        fclose(f);
+    }
+    _snprintf(p, sizeof p, "%s\\lastused", g_cacheDir);
+    {   HANDLE t = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); if (t != INVALID_HANDLE_VALUE) CloseHandle(t); }
+    _snprintf(p, sizeof p, "%s\\postfx\\agcache\\*", game);
+    if ((h = FindFirstFileA(p, &fd)) == INVALID_HANDLE_VALUE) return;
+    do {
+        OtherLs o; int gone;
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.' || !_stricmp(fd.cFileName, name)) continue;
+        _snprintf(q, sizeof q, "%s\\Landscapes\\%s", game, fd.cFileName);
+        gone = GetFileAttributesA(q) == INVALID_FILE_ATTRIBUTES;
+        memset(&o, 0, sizeof o); strncpy(o.name, fd.cFileName, sizeof o.name - 1); o.used = fd.ftLastWriteTime;
+        _snprintf(q, sizeof q, "%s\\postfx\\agcache\\%s\\*", game, fd.cFileName);
+        if ((h2 = FindFirstFileA(q, &fd2)) != INVALID_HANDLE_VALUE) {
+            do if (!(fd2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                if (gone) { _snprintf(q, sizeof q, "%s\\postfx\\agcache\\%s\\%s", game, fd.cFileName, fd2.cFileName); DeleteFileA(q); }
+                else { o.bytes += ((uint64_t)fd2.nFileSizeHigh << 32) | fd2.nFileSizeLow; if (!_stricmp(fd2.cFileName, "lastused")) o.used = fd2.ftLastWriteTime; }
+            } while (FindNextFileA(h2, &fd2));
+            FindClose(h2);
+        }
+        if (gone) {
+            _snprintf(q, sizeof q, "%s\\postfx\\agcache\\%s", game, fd.cFileName); RemoveDirectoryA(q);
+            Log("cache of landscape %s deleted: the landscape is gone", fd.cFileName); g_delOther++; continue;
+        }
+        g_others = realloc(g_others, ((size_t)g_nothers + 1) * sizeof *g_others); g_others[g_nothers++] = o; g_diskOthers += o.bytes;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+// OPEN, after the cache files were loaded: every file of this landscape's folder that belongs to no loaded tile goes (left-over
+// temporary files, tiles the landscape does not have any more, fine parts without their coarse part).
+static void CacheFolderClean(void) {
+    char p[MAX_PATH * 2]; WIN32_FIND_DATAA fd; HANDLE h; unsigned n = 0; uint64_t bytes = 0;
+    _snprintf(p, sizeof p, "%s\\*", g_cacheDir);
+    if ((h = FindFirstFileA(p, &fd)) == INVALID_HANDLE_VALUE) return;
+    do {
+        int tx, ty, k, keep = 0; char ext[16] = "";
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (!_stricmp(fd.cFileName, "lastused")) continue;
+        if (sscanf(fd.cFileName, "t%3d%3d.%15s", &tx, &ty, ext) == 3 && (!_stricmp(ext, "c3hc") || !_stricmp(ext, "fine")))
+            for (k = 0; k < g_njobs; k++) if (g_jobs[k].tx == tx && g_jobs[k].ty == ty) { keep = !_stricmp(ext, "c3hc") ? g_tileFile[k] != NULL : g_tileFine[k] != NULL; break; }
+        if (keep) continue;
+        _snprintf(p, sizeof p, "%s\\%s", g_cacheDir, fd.cFileName);
+        if (DeleteFileA(p)) { n++; bytes += ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow; }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    if (n) Log("cache: %u left-over files deleted (%.0f MB)", n, bytes / 1048576.0);
+}
+
+// Loads tile j's chunk table from its cache files (OPEN); 0 = no valid coarse file (an out-of-date one is deleted).
 static int LoadTileCache(int j) {
-    TileJob* J = &g_jobs[j]; char p[MAX_PATH * 2]; HANDLE h; CacheHead hd; CacheLeaf* cl = NULL; CacheTex* ct = NULL; DWORD got;
-    uint32_t i, l, *slot = NULL, *span = NULL; C3hChunkInfo* inf = NULL; int32_t* map = NULL; int ok = 0;
+    TileJob* J = &g_jobs[j]; char p[MAX_PATH * 2]; HANDLE h, hf; CacheHead hd; FineHead fh; CacheLeaf* cl = NULL; CacheTex* ct = NULL; DWORD got;
+    uint32_t i, l, *slot = NULL, *span = NULL; C3hChunkInfo* inf = NULL; int32_t* map = NULL; uint64_t* foff = NULL; int ok = 0, fineOk = 0;
     if (!g_cacheDir[0]) return 0;
     CachePath(p, sizeof p, j);
-    h = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
-    if (h == INVALID_HANDLE_VALUE) return 0;
+    if (!(h = OpenRead(p, 0))) return 0;
     if (!ReadFile(h, &hd, sizeof hd, &got, NULL) || got != sizeof hd || hd.magic != CACHE_MAGIC || hd.version != CACHE_VERSION || hd.lods != LODS
         || hd.splitDepth != SPLIT_DEPTH || hd.cpt != g_cpt || hd.nsrc != (uint32_t)J->nsrc0 || hd.nleaf > 65536 || hd.ntex > 1000000
         || memcmp(hd.srcSize, J->srcSize, sizeof hd.srcSize) || memcmp(hd.srcTime, J->srcTime, sizeof hd.srcTime)) {
-        CloseHandle(h); Log("tile %d %d: cache file out of date, will be made again", J->tx, J->ty); return 0;
+        CloseHandle(h); DeleteFileA(p); FinePath(p, sizeof p, j); DeleteFileA(p);
+        Log("tile %d %d: cache files out of date, deleted (made again when needed)", J->tx, J->ty); return 0;
     }
     cl = malloc((size_t)hd.nleaf * sizeof *cl + 1); ct = malloc((size_t)hd.ntex * sizeof *ct + 1);
     if (!ReadFile(h, cl, (DWORD)(hd.nleaf * sizeof *cl), &got, NULL) || got != hd.nleaf * sizeof *cl
@@ -656,111 +860,163 @@ static int LoadTileCache(int j) {
         for (l = 0; l < LODS; l++) if (ct[i].drop[l] != 0xff) { map[i] = TexId(ct[i].name, (int)l, ct[i].drop[l]); any = 1; }
         if (!any) map[i] = TexId(ct[i].name, 0, -1);
     }
+    FinePath(p, sizeof p, j);                                     // the fine part, if it is still there and belongs to this coarse part
+    if ((hf = OpenRead(p, 0)) != NULL) {
+        foff = malloc((size_t)hd.nleaf * LODS * 8 + 8);
+        fineOk = ReadFile(hf, &fh, sizeof fh, &got, NULL) && got == sizeof fh && fh.magic == FINE_MAGIC && fh.version == CACHE_VERSION && fh.nleaf == hd.nleaf
+              && fh.fineMask == hd.fineMask && !memcmp(fh.srcSize, hd.srcSize, sizeof fh.srcSize) && !memcmp(fh.srcTime, hd.srcTime, sizeof fh.srcTime)
+              && ReadFile(hf, foff, (DWORD)(hd.nleaf * LODS * 8), &got, NULL) && got == hd.nleaf * LODS * 8;
+        if (!fineOk) { CloseHandle(hf); hf = NULL; DeleteFileA(p); }
+    }
     slot = malloc((size_t)hd.nleaf * 4 + 4); span = malloc((size_t)hd.nleaf * 4 + 4); inf = malloc((size_t)hd.nleaf * sizeof *inf + 1);
     for (i = 0; i < hd.nleaf; i++) { inf[i] = cl[i].inf; span[i] = cl[i].span; }
     EnterCriticalSection(&g_tileLock);
     AssignSlots(j, inf, span, hd.nleaf, slot);
-    for (i = 0; i < hd.nleaf; i++) if (slot[i] != NO_SLOT) { g_info[slot[i]] = cl[i].inf; for (l = 0; l < LODS; l++) g_off[(size_t)slot[i] * LODS + l] = cl[i].off[l]; }
-    g_tileFile[j] = h; g_tileTexMap[j] = map; g_tileNTex[j] = hd.ntex; map = NULL; h = NULL;
+    g_tileFineMask[j] = hd.fineMask;
+    for (i = 0; i < hd.nleaf; i++) if (slot[i] != NO_SLOT) {
+        g_info[slot[i]] = cl[i].inf;
+        for (l = 0; l < LODS; l++) g_off[(size_t)slot[i] * LODS + l] = (hd.fineMask >> l & 1) ? (fineOk ? foff[(size_t)i * LODS + l] : 0) : cl[i].off[l];
+    }
+    g_tileFile[j] = h; g_tileDiskBytes[j] = FileSize(h); g_tileTexMap[j] = map; g_tileNTex[j] = hd.ntex; map = NULL; h = NULL;
+    if (fineOk) { g_tileFine[j] = hf; g_tileFineBytes[j] = FileSize(hf); g_fineState[j] = 2; } else g_fineState[j] = hd.fineMask ? 0 : 2;
+    g_diskThis += g_tileDiskBytes[j] + g_tileFineBytes[j];
     g_tileSent[j] = 1; g_tileState[j] = 2; g_tilesCached++;
     LeaveCriticalSection(&g_tileLock);
     ok = 1;
 done:
     if (h) CloseHandle(h);
-    free(cl); free(ct); free(map); free(slot); free(span); free(inf);
+    free(cl); free(ct); free(map); free(slot); free(span); free(inf); free(foff);
     return ok;
 }
 
-// Writes tile j's freshly cut chunks to its cache file, then serves them from there and frees them (worker thread).
-static int WriteTileCache(int j, const Leaf* lf, const uint32_t* slot, uint32_t n) {
-    TileJob* J = &g_jobs[j]; char p[MAX_PATH * 2], tmp[MAX_PATH * 2]; HANDLE h, hr; CacheHead hd; CacheLeaf* cl; CacheTex* ct; DWORD w;
-    int32_t* loc; int32_t* gl = NULL; uint32_t ntex = 0, i, l, k; uint64_t off; int ok = 1; uint8_t* buf = NULL; size_t bufCap = 0; DWORD t0 = GetTickCount();
+// Writes tile j's freshly cut chunks to its cache files (fineOnly: the coarse file is there, only the fine one is made again), then
+// they are served from there; what is in memory becomes a cache entry (worker thread). 0 = not written (disk full: kept in memory).
+static int WriteTileCache(int j, const Leaf* lf, const uint32_t* slot, uint32_t n, int fineOnly) {
+    TileJob* J = &g_jobs[j]; char p[MAX_PATH * 2], tmp[MAX_PATH * 2]; HANDLE h, hr = NULL, hf = NULL; DWORD w, t0 = GetTickCount(), old = GetTickCount() - 600000;
+    uint32_t mask = n ? FineMaskOf(&lf[0].inf) : 0, ntex = 0, i, l, k; int32_t* loc; int32_t* gl = NULL; CacheLeaf* cl = NULL; CacheTex* ct = NULL;
+    uint64_t* foff = NULL; uint64_t coarseB = 0, fineB = 0, off, coarseFile = 0, fineFile = 0; int ok = 1; uint8_t* buf = NULL; size_t bufCap = 0;
     if (!g_cacheDir[0]) return 0;
+    for (i = 0; i < n; i++) for (l = 0; l < LODS; l++) if (lf[i].cd.blob[l].n) { if ((mask >> l) & 1) fineB += lf[i].cd.blob[l].n; else coarseB += lf[i].cd.blob[l].n; }
+    g_writingTile = j;
+    if (!DiskRoom(fineB + (fineOnly ? 0 : coarseB) + (64u << 20))) { g_writingTile = -1; return 0; }
     loc = malloc((size_t)g_texCap * 4 + 4); memset(loc, 0xff, (size_t)g_texCap * 4 + 4);
-    for (i = 0; i < n; i++) for (l = 0; l < LODS; l++) if (lf[i].cd.blob[l].n) {
-        const C3hChunk* c = (const C3hChunk*)lf[i].cd.blob[l].p; const C3hPart* pt = (const C3hPart*)(c + 1);
-        for (k = 0; k < c->n_parts; k++) { int t = pt[k].texture; if (t >= 0 && (uint32_t)t < g_texCap && loc[t] < 0) { loc[t] = (int32_t)ntex; gl = realloc(gl, (ntex + 1) * 4); gl[ntex++] = t; } }
+    if (fineOnly) { for (k = 0; k < g_tileNTex[j]; k++) if (g_tileTexMap[j][k] >= 0) loc[g_tileTexMap[j][k]] = (int32_t)k; }
+    else {
+        for (i = 0; i < n; i++) for (l = 0; l < LODS; l++) if (lf[i].cd.blob[l].n) {
+            const C3hChunk* c = (const C3hChunk*)lf[i].cd.blob[l].p; const C3hPart* pt = (const C3hPart*)(c + 1);
+            for (k = 0; k < c->n_parts; k++) { int t = pt[k].texture; if (t >= 0 && (uint32_t)t < g_texCap && loc[t] < 0) { loc[t] = (int32_t)ntex; gl = realloc(gl, (ntex + 1) * 4); gl[ntex++] = t; } }
+        }
+        ct = calloc(ntex + 1, sizeof *ct);
+        for (k = 0; k < ntex; k++) { strncpy(ct[k].name, g_tex[gl[k]], 259); memcpy(ct[k].drop, g_texDrop[gl[k]], LODS); }
+        // coarse file: chunk table (all LODs' sizes, offsets of the coarse ones), textures, coarse answers
+        {   CacheHead hd; cl = calloc(n + 1, sizeof *cl);
+            off = sizeof hd + (uint64_t)n * sizeof *cl + (uint64_t)ntex * sizeof *ct;
+            for (i = 0; i < n; i++) {
+                cl[i].inf = lf[i].inf; cl[i].span = (uint32_t)lf[i].span;
+                for (l = 0; l < LODS; l++) { cl[i].inf.bytes[l] = (uint32_t)lf[i].cd.blob[l].n; if (lf[i].cd.blob[l].n && !((mask >> l) & 1)) { cl[i].off[l] = off; off += lf[i].cd.blob[l].n; } }
+            }
+            memset(&hd, 0, sizeof hd);
+            hd.magic = CACHE_MAGIC; hd.version = CACHE_VERSION; hd.nsrc = (uint32_t)J->nsrc0; hd.nleaf = n; hd.ntex = ntex; hd.lods = LODS; hd.splitDepth = SPLIT_DEPTH; hd.cpt = g_cpt; hd.fineMask = mask;
+            memcpy(hd.srcSize, J->srcSize, sizeof hd.srcSize); memcpy(hd.srcTime, J->srcTime, sizeof hd.srcTime);
+            CachePath(p, sizeof p, j); _snprintf(tmp, sizeof tmp, "%s.tmp", p);
+            if (!(h = CreateTmp(tmp))) ok = 0;
+            else {
+                ok = WriteFile(h, &hd, sizeof hd, &w, NULL) && w == sizeof hd && WriteFile(h, cl, (DWORD)(n * sizeof *cl), &w, NULL) && w == n * sizeof *cl
+                  && WriteFile(h, ct, (DWORD)(ntex * sizeof *ct), &w, NULL) && w == ntex * sizeof *ct && WriteBlobs(h, lf, n, ~mask & 0xfu, loc, &buf, &bufCap);
+                CloseHandle(h);
+                ok = ok && MoveFileExA(tmp, p, MOVEFILE_REPLACE_EXISTING) && (hr = OpenRead(p, 0)) != NULL;
+                if (!ok) DeleteFileA(tmp);
+            }
+            coarseFile = off; }
     }
-    ct = calloc(ntex + 1, sizeof *ct);
-    for (k = 0; k < ntex; k++) { strncpy(ct[k].name, g_tex[gl[k]], 259); memcpy(ct[k].drop, g_texDrop[gl[k]], LODS); }
-    cl = calloc(n + 1, sizeof *cl);
-    off = sizeof hd + (uint64_t)n * sizeof *cl + (uint64_t)ntex * sizeof *ct;
-    for (i = 0; i < n; i++) {
-        cl[i].inf = lf[i].inf; cl[i].span = (uint32_t)lf[i].span;
-        for (l = 0; l < LODS; l++) { cl[i].inf.bytes[l] = (uint32_t)lf[i].cd.blob[l].n; if (lf[i].cd.blob[l].n) { cl[i].off[l] = off; off += lf[i].cd.blob[l].n; } }
+    if (ok && fineB) {                                            // fine file: offsets of the fine answers, the answers
+        FineHead fh; memset(&fh, 0, sizeof fh);
+        fh.magic = FINE_MAGIC; fh.version = CACHE_VERSION; fh.nleaf = n; fh.fineMask = mask;
+        memcpy(fh.srcSize, J->srcSize, sizeof fh.srcSize); memcpy(fh.srcTime, J->srcTime, sizeof fh.srcTime);
+        foff = calloc((size_t)n * LODS + 1, 8); off = sizeof fh + (uint64_t)n * LODS * 8;
+        for (i = 0; i < n; i++) for (l = 0; l < LODS; l++) if (((mask >> l) & 1) && lf[i].cd.blob[l].n) { foff[(size_t)i * LODS + l] = off; off += lf[i].cd.blob[l].n; }
+        FinePath(p, sizeof p, j); _snprintf(tmp, sizeof tmp, "%s.tmp", p);
+        if (!(h = CreateTmp(tmp))) ok = 0;
+        else {
+            ok = WriteFile(h, &fh, sizeof fh, &w, NULL) && w == sizeof fh && WriteFile(h, foff, (DWORD)((size_t)n * LODS * 8), &w, NULL) && w == (size_t)n * LODS * 8
+              && WriteBlobs(h, lf, n, mask, loc, &buf, &bufCap);
+            CloseHandle(h);
+            ok = ok && MoveFileExA(tmp, p, MOVEFILE_REPLACE_EXISTING) && (hf = OpenRead(p, 0)) != NULL;
+            if (!ok) DeleteFileA(tmp);
+        }
+        fineFile = off;
     }
-    memset(&hd, 0, sizeof hd);
-    hd.magic = CACHE_MAGIC; hd.version = CACHE_VERSION; hd.nsrc = (uint32_t)J->nsrc0; hd.nleaf = n; hd.ntex = ntex; hd.lods = LODS; hd.splitDepth = SPLIT_DEPTH; hd.cpt = g_cpt;
-    memcpy(hd.srcSize, J->srcSize, sizeof hd.srcSize); memcpy(hd.srcTime, J->srcTime, sizeof hd.srcTime);
-    CachePath(p, sizeof p, j); _snprintf(tmp, sizeof tmp, "%s.tmp", p);
-    h = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-    if (h == INVALID_HANDLE_VALUE) { Log("tile %d %d: cannot write the cache file %s (%lu): chunks stay in memory", J->tx, J->ty, tmp, GetLastError()); free(loc); free(gl); free(ct); free(cl); return 0; }
-    LowIoPriority(h);
-    ok = WriteFile(h, &hd, sizeof hd, &w, NULL) && w == sizeof hd && WriteFile(h, cl, (DWORD)(n * sizeof *cl), &w, NULL) && w == n * sizeof *cl
-      && WriteFile(h, ct, (DWORD)(ntex * sizeof *ct), &w, NULL) && w == ntex * sizeof *ct;
-    for (i = 0; ok && i < n; i++) for (l = 0; ok && l < LODS; l++) if (lf[i].cd.blob[l].n) {   // answers with texture fields as cache indices
-        size_t sz = lf[i].cd.blob[l].n; C3hChunk* c; C3hPart* pt;
-        if (sz > bufCap) { free(buf); bufCap = sz; buf = malloc(bufCap); }
-        memcpy(buf, lf[i].cd.blob[l].p, sz); c = (C3hChunk*)buf; pt = (C3hPart*)(c + 1);
-        for (k = 0; k < c->n_parts; k++) if (pt[k].texture >= 0) pt[k].texture = (uint32_t)pt[k].texture < g_texCap ? loc[pt[k].texture] : -1;
-        ok = WriteFile(h, buf, (DWORD)sz, &w, NULL) && w == sz;
+    free(buf); free(loc); free(ct);
+    if (!ok) {
+        Log("tile %d %d: writing its cache files failed (%lu): chunks stay in memory", J->tx, J->ty, GetLastError());
+        if (hr) { CloseHandle(hr); CachePath(p, sizeof p, j); DeleteFileA(p); }
+        free(gl); free(cl); free(foff); g_writingTile = -1; return 0;
     }
-    CloseHandle(h); free(buf); free(loc); free(ct);
-    if (!ok || !MoveFileExA(tmp, p, MOVEFILE_REPLACE_EXISTING)) {
-        Log("tile %d %d: writing the cache file failed (%lu, disk full?): chunks stay in memory", J->tx, J->ty, GetLastError()); DeleteFileA(tmp); free(gl); free(cl); return 0;
+    EnterCriticalSection(&g_tileLock);                           // from now on the files have them: what is in memory is a cache (MemTrim)
+    for (i = 0; i < n; i++) if (slot[i] != NO_SLOT) for (l = 0; l < LODS; l++) {
+        size_t s = (size_t)slot[i] * LODS + l; uint64_t o; Buf* b = &g_chunks[slot[i]].blob[l];
+        if ((mask >> l) & 1) o = foff ? foff[(size_t)i * LODS + l] : 0;
+        else if (fineOnly) continue;                              // coarse part: unchanged
+        else o = cl[i].off[l];
+        if (!o) continue;
+        if (b->p && !g_off[s]) { g_lazyBytes -= b->n; g_tileBytes[j] -= b->n; g_ramChunks += b->n; g_blobUse[s] = fineOnly ? GetTickCount() : old; }   // whole tile: goes first; fine part again: wanted now
+        g_off[s] = o;
     }
-    hr = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
-    if (hr == INVALID_HANDLE_VALUE) { free(gl); free(cl); return 0; }
-    EnterCriticalSection(&g_tileLock);                           // from now on the file has them: what is in memory is a cache (MemTrim)
-    {   DWORD old = GetTickCount() - 600000;                     // all of a tile (up to GBs), most of it not wanted soon: these go first,
-        for (i = 0; i < n; i++) if (slot[i] != NO_SLOT) for (l = 0; l < LODS; l++) {   // before what was served or loaded ahead
-            g_off[(size_t)slot[i] * LODS + l] = cl[i].off[l];
-            if (g_chunks[slot[i]].blob[l].p) g_blobUse[(size_t)slot[i] * LODS + l] = old;
-        } }
-    g_tileFile[j] = hr; g_tileTexMap[j] = gl; g_tileNTex[j] = ntex;
-    g_lazyBytes -= g_tileBytes[j]; g_ramChunks += g_tileBytes[j]; g_tileBytes[j] = 0; g_tilesCached++;
+    if (!fineOnly) { g_tileFile[j] = hr; g_tileTexMap[j] = gl; g_tileNTex[j] = ntex; gl = NULL; g_tileDiskBytes[j] = coarseFile; g_diskThis += coarseFile; g_tilesCached++; }
+    if (hf) { g_tileFine[j] = hf; g_tileFineBytes[j] = fineFile; g_diskThis += fineFile; }
+    g_tileFineMask[j] = mask;
     LeaveCriticalSection(&g_tileLock);
-    Log("tile %d %d: cache file written (%.0f MB, %u textures, %lu ms)", J->tx, J->ty, off / 1048576.0, ntex, GetTickCount() - t0);
-    free(cl);
+    g_writingTile = -1;
+    Log("tile %d %d: cache files written (%s%.0f MB coarse, %.0f MB fine, %u textures, %lu ms; cache %.1f GB, others %.1f GB)", J->tx, J->ty, fineOnly ? "fine part again; " : "",
+        coarseFile / 1048576.0, fineFile / 1048576.0, fineOnly ? g_tileNTex[j] : ntex, GetTickCount() - t0, g_diskThis / 1073741824.0, g_diskOthers / 1073741824.0);
+    free(gl); free(cl); free(foff);
     return 1;
 }
 
-// Tiles whose chunks are only in memory (no cache file) and that nobody used for 20 s go above g_lazyBudget.
+// Answers that are only in memory (their cache file could not be written) of tiles nobody used for 20 s go above g_lazyBudget.
 static void DropTiles(int keep) {
     DWORD now = GetTickCount(); uint32_t* sl = malloc(((size_t)g_cpt * g_cpt + 65536) * 4);
     EnterCriticalSection(&g_tileLock);
     while (g_lazyBytes > g_lazyBudget) {
-        int k, best = -1; DWORD oldest = 0; uint32_t i, n, l;
-        for (k = 0; k < g_njobs; k++) if (g_tileState[k] == 2 && !g_tileFile[k] && k != keep && now - g_tileUse[k] > 20000 && (best < 0 || now - g_tileUse[k] > oldest)) { best = k; oldest = now - g_tileUse[k]; }
+        int k, best = -1; DWORD oldest = 0; uint32_t i, n; int l;
+        for (k = 0; k < g_njobs; k++) if (g_tileState[k] == 2 && g_fineState[k] != 3 && g_tileBytes[k] && k != keep && now - g_tileUse[k] > 20000 && (best < 0 || now - g_tileUse[k] > oldest)) { best = k; oldest = now - g_tileUse[k]; }
         if (best < 0) break;
         n = TileSlots(best, sl);
-        for (i = 0; i < n; i++) for (l = 0; l < LODS; l++) { Buf* b = &g_chunks[sl[i]].blob[l]; free(b->p); b->p = NULL; b->n = 0; }
-        g_lazyBytes -= g_tileBytes[best]; g_tileBytes[best] = 0; g_tileState[best] = 0; g_tilesDropped++;
+        for (i = 0; i < n; i++) for (l = 0; l < LODS; l++) if (!g_off[(size_t)sl[i] * LODS + l]) BlobFree(sl[i], l);
+        if (!g_tileFile[best]) g_tileState[best] = 0; else g_fineState[best] = 0;   // cut again when needed
+        g_tilesDropped++;
     }
     LeaveCriticalSection(&g_tileLock);
     free(sl);
 }
 
-// Reads and cuts tile j (worker thread), publishes its chunks, then writes its cache file.
+// Cuts tile j (worker thread) and publishes its chunks, then writes its cache files. When its coarse part is cached already (the fine
+// part was deleted far away and is wanted again), only the fine answers are kept and the fine file is made again.
 static void ReadTile(int j) {
-    TileJob* J = &g_jobs[j]; uint32_t i, l, n, *slot, *span, dropped = 0; C3hChunkInfo* inf; uint64_t sum = 0;
+    TileJob* J = &g_jobs[j]; uint32_t i, n, *slot, *span, dropped = 0, mask; int l, recut = g_tileFile[j] != NULL; C3hChunkInfo* inf;
     J->leaf = NULL; J->nleaf = J->cap = J->split = 0; memset(J->tris, 0, sizeof J->tris); memset(J->bytes, 0, sizeof J->bytes); J->nsrc = J->nsrc0;
     ProcessTile(J);
-    n = J->nleaf; slot = malloc((size_t)n * 4 + 4); span = malloc((size_t)n * 4 + 4); inf = malloc((size_t)n * sizeof *inf + 1);
+    n = J->nleaf; mask = n ? FineMaskOf(&J->leaf[0].inf) : 0;
+    slot = malloc((size_t)n * 4 + 4); span = malloc((size_t)n * 4 + 4); inf = malloc((size_t)n * sizeof *inf + 1);
     for (i = 0; i < n; i++) { inf[i] = J->leaf[i].inf; span[i] = (uint32_t)J->leaf[i].span; }
     EnterCriticalSection(&g_tileLock);
     AssignSlots(j, inf, span, n, slot);
     for (i = 0; i < n; i++) {
         Leaf* L = &J->leaf[i];
         if (slot[i] == NO_SLOT) { for (l = 0; l < LODS; l++) free(L->cd.blob[l].p); memset(&L->cd, 0, sizeof L->cd); dropped++; continue; }
-        g_info[slot[i]] = L->inf; g_chunks[slot[i]] = L->cd;
-        for (l = 0; l < LODS; l++) { g_off[(size_t)slot[i] * LODS + l] = 0; sum += L->cd.blob[l].n; }
+        g_info[slot[i]] = L->inf;
+        for (l = 0; l < LODS; l++) {
+            Buf* b = &L->cd.blob[l];
+            if (recut && !((mask >> l) & 1)) { free(b->p); b->p = NULL; b->n = 0; continue; }   // coarse part: in its file already
+            BlobFree(slot[i], l); g_off[(size_t)slot[i] * LODS + l] = 0;
+            g_chunks[slot[i]].blob[l] = *b; g_lazyBytes += b->n; g_tileBytes[j] += b->n;
+        }
     }
-    g_tileBytes[j] = sum; g_lazyBytes += sum; g_tilesRead++;
-    MemoryBarrier(); g_tileState[j] = 2;
+    g_tileFineMask[j] = mask; g_tilesRead++;
+    MemoryBarrier(); g_fineState[j] = 2; g_tileState[j] = 2;
     LeaveCriticalSection(&g_tileLock);
     if (dropped) Log("tile %d %d: %u pieces dropped (no free slots)", J->tx, J->ty, dropped);
-    if (n) WriteTileCache(j, J->leaf, slot, n);
+    if (n) WriteTileCache(j, J->leaf, slot, n, recut);
     free(J->leaf); J->leaf = NULL; J->nleaf = J->cap = 0;
     free(slot); free(span); free(inf);
     DropTiles(j);
@@ -771,8 +1027,9 @@ static void ReadTile(int j) {
 typedef struct { DWORD use; uint32_t key; } UseKey;
 static DWORD g_cmpNow;
 static int CmpUse(const void* a, const void* b) { DWORD x = g_cmpNow - ((const UseKey*)a)->use, y = g_cmpNow - ((const UseKey*)b)->use; return x > y ? -1 : x < y; }
-static void MemTrim(void) {
-    int64_t need = -MemHeadroom(); uint32_t i, l, n = 0, k; UseKey* cand; DWORD now = GetTickCount(); unsigned freed = 0; uint64_t before = g_ramChunks + g_texCacheBytes;
+// extra: memory about to be needed besides the cache (cutting a tile needs ~3x its source files for a while): made free beforehand
+static void MemTrimFor(uint64_t extra) {
+    int64_t need = (int64_t)extra - MemHeadroom(); uint32_t i, l, n = 0, k; UseKey* cand; DWORD now = GetTickCount(); unsigned freed = 0; uint64_t before = g_ramChunks + g_texCacheBytes;
     if (need <= 0 || !g_lazy) return;
     g_cmpNow = now;
     need += 128ll << 20;                                          // a little more, so it does not run again at once
@@ -795,23 +1052,42 @@ static void MemTrim(void) {
         TexEvict(-1, g_texCacheBytes > (uint64_t)need ? g_texCacheBytes - (uint64_t)need : 0);
         LeaveCriticalSection(&g_texFileLock);
     }
-    Log("memory: gave back %.0f MB (%u chunk answers, the rest texture files) for the game and Windows; now holding %.0f MB",
-        (double)(before - g_ramChunks - g_texCacheBytes) / 1048576.0, freed, (double)(g_ramChunks + g_texCacheBytes) / 1048576.0);
+    Log("memory: gave back %.0f MB (%u chunk answers, the rest texture files) for the game and Windows%s; now holding %.0f MB",
+        (double)(before - g_ramChunks - g_texCacheBytes) / 1048576.0, freed, extra ? " (before cutting a tile)" : "", (double)(g_ramChunks + g_texCacheBytes) / 1048576.0);
+}
+static void MemTrim(void) { MemTrimFor(0); }
+
+// While flying: the fine cache file of every tile more than g_fineKm from the camera is deleted, both files beyond g_keepKm (worker,
+// every 5 s). Both radii stay at least 5 km beyond what the mod may want (view range + look-ahead), so nothing in view is deleted.
+static void CacheSweep(void) {
+    static DWORD last; int j; double fineR, keepR;
+    if (!g_camKnown || !g_lazy || GetTickCount() - last < 5000) return;
+    last = GetTickCount();
+    fineR = g_fineKm * 1000.0; if (fineR < g_needR + 5000.0) fineR = g_needR + 5000.0;
+    keepR = g_keepKm * 1000.0; if (keepR < fineR) keepR = fineR;
+    for (j = 0; j < g_njobs && g_lazy; j++) {
+        double d;
+        if (g_tileState[j] != 2 || g_fineState[j] == 3 || (!g_tileFile[j] && !g_tileFine[j])) continue;
+        d = TileDist(j);
+        if (d > keepR && g_tileFile[j]) DeleteTileCache(j, 1, d);
+        else if (d > fineR && g_tileFine[j]) DeleteTileCache(j, 0, d);
+    }
 }
 
 // Ahead of need (worker): chunk c's answer at LOD l from tile j's cache file into memory, with its textures.
 static void AheadChunk(int j, uint32_t c, int l) {
-    uint64_t off; uint32_t n, k; uint8_t* p; DWORD got = 0; OVERLAPPED o; HANDLE h; C3hChunk* ch; C3hPart* pt;
+    uint64_t off; uint32_t n, k; uint8_t* p; DWORD got = 0; OVERLAPPED o; HANDLE h; HANDLE* bg; C3hChunk* ch; C3hPart* pt; int fine = IsFine(j, l);
     EnterCriticalSection(&g_tileLock);
     off = g_off[(size_t)c * LODS + l]; n = g_info[c].bytes[l];
-    if (g_chunks[c].blob[l].p || !off || !n || !g_tileFile[j]) { LeaveCriticalSection(&g_tileLock); return; }
+    if (g_chunks[c].blob[l].p || !off || !n || !(fine ? g_tileFine[j] : g_tileFile[j])) { LeaveCriticalSection(&g_tileLock); return; }
     LeaveCriticalSection(&g_tileLock);
     if (!MemRoom(n)) return;
-    if (!(h = g_tileFileBg[j])) {
-        char path[MAX_PATH * 2]; CachePath(path, sizeof path, j);
-        h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
-        if (h == INVALID_HANDLE_VALUE) return;
-        LowIoPriority(h); g_tileFileBg[j] = h;
+    bg = fine ? &g_tileFineBg[j] : &g_tileFileBg[j];
+    if (!(h = *bg)) {
+        char path[MAX_PATH * 2];
+        if (fine) FinePath(path, sizeof path, j); else CachePath(path, sizeof path, j);
+        if (!(h = OpenRead(path, 1))) return;
+        *bg = h;
     }
     if (!(p = malloc(n))) return;
     memset(&o, 0, sizeof o); o.Offset = (DWORD)off; o.OffsetHigh = (DWORD)(off >> 32);
@@ -819,7 +1095,7 @@ static void AheadChunk(int j, uint32_t c, int l) {
     ch = (C3hChunk*)p; pt = (C3hPart*)(ch + 1);
     for (k = 0; k < ch->n_parts; k++) if (pt[k].texture >= 0) pt[k].texture = (uint32_t)pt[k].texture < g_tileNTex[j] ? g_tileTexMap[j][pt[k].texture] : -1;
     EnterCriticalSection(&g_tileLock);
-    if (!g_chunks[c].blob[l].p) { g_chunks[c].blob[l].p = p; g_chunks[c].blob[l].n = n; g_ramChunks += n; g_blobUse[(size_t)c * LODS + l] = GetTickCount(); g_aheadLoaded++; p = NULL; }
+    if (!g_chunks[c].blob[l].p && g_off[(size_t)c * LODS + l]) { g_chunks[c].blob[l].p = p; g_chunks[c].blob[l].n = n; g_ramChunks += n; g_blobUse[(size_t)c * LODS + l] = GetTickCount(); g_aheadLoaded++; p = NULL; }
     LeaveCriticalSection(&g_tileLock);
     if (p) { free(p); return; }
     {   int ids[256]; uint32_t ni = 0;                            // its textures (ids copied under the lock, files read outside)
@@ -832,54 +1108,67 @@ static void AheadChunk(int j, uint32_t c, int l) {
         for (k = 0; k < ni; k++) if (MemRoom(4u << 20)) TexEnsure(ids[k], 1, NULL);
     }
 }
-static int AnyTileWanted(void) { int k; for (k = 0; k < g_njobs; k++) if (g_tileState[k] == 1) return 1; return 0; }
-// Works through the mod's list of chunks it will probably want soon (nearest first): tiles not cut yet are queued for cutting
-// (behind the ones the mod is waiting for), chunks of cut tiles are loaded into memory. Returns when the list is done or replaced,
-// or a tile is wanted.
+// a tile is wanted for cutting (not cut yet, or its fine part is wanted again), asked for within the last 10 s
+static int FineWanted(int k, DWORD now) { return g_tileState[k] == 2 && g_fineState[k] == 0 && g_fineWant[k] && now - g_fineWant[k] < 10000; }
+static int AnyTileWanted(void) { int k; DWORD now = GetTickCount(); for (k = 0; k < g_njobs; k++) if (g_tileState[k] == 1 || FineWanted(k, now)) return 1; return 0; }
+// Works through the mod's list of chunks it will probably want soon (nearest first): tiles not cut yet (or without their fine part when
+// a fine LOD is on the list) are queued for cutting, behind the ones the mod waits for; chunks of cut tiles are loaded into memory.
+// Returns when the list is done or replaced, or a tile is wanted.
 static void AheadWork(void) {
     LONG gen = g_prefGen; uint32_t k;
     for (k = 0; g_lazy; k++) {
-        C3hPrefetchItem it; uint32_t j; LONG st; DWORD now = GetTickCount();
+        C3hPrefetchItem it; uint32_t j; LONG st; DWORD now = GetTickCount(); int cut = 0;
         EnterCriticalSection(&g_prefLock);
         if (gen != g_prefGen || k >= g_npref) { LeaveCriticalSection(&g_prefLock); return; }
         it = g_pref[k];
         LeaveCriticalSection(&g_prefLock);
         if (AnyTileWanted()) return;
+        CacheSweep();                                             // (every 5 s at most)
         if (it.chunk >= g_cap || it.lod < 0 || it.lod >= LODS || (j = g_slotTile[it.chunk]) == NO_SLOT) continue;
         EnterCriticalSection(&g_tileLock);
         st = g_tileState[j];
         if (st == 0 || st == 1) {                                 // not cut yet: wanted, a bit behind the tiles the mod waits for
             float d = it.dist + 2000.0f;
             if (st == 0 || now - g_tileReq[j] > 1000 || d < g_tileDist[j]) g_tileDist[j] = d;
-            g_tileState[j] = 1; g_tileReq[j] = now;
+            g_tileState[j] = 1; g_tileReq[j] = now; cut = 1;
+        } else if (st == 2 && IsFine((int)j, it.lod) && g_fineState[j] == 0 && g_info[it.chunk].bytes[it.lod]) {   // fine part let go: again
+            float d = it.dist + 2000.0f;
+            if (now - g_fineWant[j] > 1000 || d < g_fineDist[j]) g_fineDist[j] = d;
+            g_fineWant[j] = now; cut = 1;
         }
         LeaveCriticalSection(&g_tileLock);
-        if (st == 0 || st == 1) return;
+        if (cut) return;
         if (st == 2) AheadChunk((int)j, it.chunk, it.lod);
     }
 }
 
-// Background worker: gives memory back when needed, cuts the wanted tiles (nearest to the camera first; tiles nobody asked for
-// in 10 s are forgotten), then loads what the mod will probably want soon.
+// Background worker: gives memory back when needed, deletes cache files far from the camera, cuts the wanted tiles (nearest to the
+// camera first; tiles nobody asked for in 10 s are forgotten), then loads what the mod will probably want soon.
 static DWORD WINAPI LazyWorker(LPVOID unused) {
     (void)unused;
     for (;;) {
         WaitForSingleObject(g_workEv, 250);
         MemTrim();
+        CacheSweep();
         for (;;) {
-            int j = -1, k; float bd = 1e30f; DWORD now = GetTickCount();
+            int j = -1, k, fine = 0; float bd = 1e30f; DWORD now = GetTickCount();
             EnterCriticalSection(&g_tileLock);
-            for (k = 0; k < g_njobs && g_lazy; k++) if (g_tileState[k] == 1) {
-                if (now - g_tileReq[k] > 10000) { g_tileState[k] = 0; continue; }
-                if (g_tileDist[k] < bd) { bd = g_tileDist[k]; j = k; }
+            for (k = 0; k < g_njobs && g_lazy; k++) {
+                if (g_tileState[k] == 1) {
+                    if (now - g_tileReq[k] > 10000) { g_tileState[k] = 0; continue; }
+                    if (g_tileDist[k] < bd) { bd = g_tileDist[k]; j = k; fine = 0; }
+                } else if (FineWanted(k, now) && g_fineDist[k] < bd) { bd = g_fineDist[k]; j = k; fine = 1; }
             }
-            if (j >= 0) { g_tileState[j] = 3; g_busyTile = j; }
+            if (j >= 0) { if (fine) g_fineState[j] = 3; else g_tileState[j] = 3; g_busyTile = j; }
             LeaveCriticalSection(&g_tileLock);
             if (j < 0) break;
-            Log("tile %d %d: reading (wanted at %.0f m)", g_jobs[j].tx, g_jobs[j].ty, bd);
+            Log("tile %d %d: %s (wanted at %.0f m)", g_jobs[j].tx, g_jobs[j].ty, fine ? "cutting its fine part again" : "reading", bd);
+            {   uint64_t src = 0; int s; for (s = 0; s < g_jobs[j].nsrc0; s++) src += g_jobs[j].srcSize[s];
+                MemTrimFor(src * 3); }                            // room for cutting it, from our own cache (not from the game)
             ReadTile(j);
             g_busyTile = -1;
             MemTrim();
+            CacheSweep();                                         // (also between tiles: after a jump there may be many to cut)
         }
         g_aheadBusy = 1;
         if (g_lazy) AheadWork();
@@ -1118,41 +1407,47 @@ static size_t MakeTextureLocked(uint8_t* dst, size_t cap, int id, int drop, char
     return sz;
 }
 
-// CHUNK request on a big landscape: never waits for a tile to be read (that is the worker's job, nearest wanted tile first).
+// CHUNK request on a big landscape: never waits for a tile to be cut (that is the worker's job, nearest wanted tile first).
 static void ServeLazy(C3hHeader* hd, uint8_t* arena, uint32_t c, int l) {
-    uint32_t j; DWORD now = GetTickCount(); float d = hd->req_arg[2] > 0 ? (float)hd->req_arg[2] : 0.0f; LONG st;
+    uint32_t j; DWORD now = GetTickCount(); float d = hd->req_arg[2] > 0 ? (float)hd->req_arg[2] : 0.0f; LONG st; size_t s = (size_t)c * LODS + l;
     if (c >= g_cap || (j = g_slotTile[c]) == NO_SLOT) { hd->status = -1; sprintf(hd->resp_msg, "chunk %u: no such slot", c); return; }
     EnterCriticalSection(&g_tileLock);
     g_tileUse[j] = now;
     if (now - g_tileReq[j] > 1000 || d < g_tileDist[j]) g_tileDist[j] = d;           // nearest request of the last second
     g_tileReq[j] = now;
     st = g_tileState[j];
-    if (st != 2) {                                                                  // not read yet: wanted (worker), ask again later
+    if (st != 2) {                                                                  // not cut yet: wanted (worker), ask again later
         if (st == 0) { g_tileState[j] = 1; SetEvent(g_workEv); }
         hd->status = C3H_ST_PENDING;
-    } else if (!g_tileSent[j]) {                                                    // first answer after reading: the tile's chunks
-        C3hLayout* lay = (C3hLayout*)arena; C3hLayoutEntry* e = (C3hLayoutEntry*)(lay + 1); uint32_t* sl = malloc(((size_t)g_cpt * g_cpt + g_tileNExtra[j] + 1) * 4), n, i;
+    } else if (!g_tileSent[j]) {                                                    // first answer after cutting: the tile's chunks
+        C3hLayout* lay = (C3hLayout*)arena; C3hLayoutEntry* e = (C3hLayoutEntry*)(lay + 1); uint32_t* sl = TileSlotBuf((int)j), n, i;
         n = TileSlots((int)j, sl);
         for (i = 0; i < n; i++) { e[i].index = sl[i]; e[i].info = g_info[sl[i]]; }
         lay->n = n; hd->resp_size = (uint32_t)(sizeof *lay + (size_t)n * sizeof *e); hd->status = C3H_ST_LAYOUT;
         g_tileSent[j] = 1; free(sl);
     } else if (g_chunks[c].blob[l].n) {                                             // in memory
         memcpy(arena, g_chunks[c].blob[l].p, g_chunks[c].blob[l].n); hd->resp_size = (uint32_t)g_chunks[c].blob[l].n;
-        g_blobUse[(size_t)c * LODS + l] = now; g_ramHits++;
-    } else if (g_off[(size_t)c * LODS + l] && g_tileFile[j]) {                      // in the tile's cache file
-        uint32_t n = g_info[c].bytes[l]; DWORD got = 0; OVERLAPPED o; uint64_t off = g_off[(size_t)c * LODS + l];
-        memset(&o, 0, sizeof o); o.Offset = (DWORD)off; o.OffsetHigh = (DWORD)(off >> 32);
-        if (n > hd->arena_size || !ReadFile(g_tileFile[j], arena, n, &got, &o) || got != n) {
+        g_blobUse[s] = now; g_ramHits++;
+    } else if (g_off[s] && (IsFine((int)j, l) ? g_tileFine[j] : g_tileFile[j])) {    // in one of the tile's cache files
+        HANDLE h = IsFine((int)j, l) ? g_tileFine[j] : g_tileFile[j]; uint32_t n = g_info[c].bytes[l]; DWORD got = 0; OVERLAPPED o;
+        memset(&o, 0, sizeof o); o.Offset = (DWORD)g_off[s]; o.OffsetHigh = (DWORD)(g_off[s] >> 32);
+        if (n > hd->arena_size || !ReadFile(h, arena, n, &got, &o) || got != n) {
             hd->status = -1; sprintf(hd->resp_msg, "chunk %u lod %d: cannot read %u bytes from the cache file (%lu)", c, l, n, GetLastError());
         } else {
-            C3hChunk* h = (C3hChunk*)arena; C3hPart* p = (C3hPart*)(h + 1); uint32_t k;
-            for (k = 0; k < h->n_parts; k++) if (p[k].texture >= 0) p[k].texture = (uint32_t)p[k].texture < g_tileNTex[j] ? g_tileTexMap[j][p[k].texture] : -1;
+            C3hChunk* ch = (C3hChunk*)arena; C3hPart* p = (C3hPart*)(ch + 1); uint32_t k;
+            for (k = 0; k < ch->n_parts; k++) if (p[k].texture >= 0) p[k].texture = (uint32_t)p[k].texture < g_tileNTex[j] ? g_tileTexMap[j][p[k].texture] : -1;
             hd->resp_size = n; g_cacheHits++;
             if (MemRoom(n)) {                                                       // keep it: asked again (LOD back) -> from memory
                 uint8_t* m = malloc(n);
-                if (m) { memcpy(m, arena, n); g_chunks[c].blob[l].p = m; g_chunks[c].blob[l].n = n; g_ramChunks += n; g_blobUse[(size_t)c * LODS + l] = now; }
+                if (m) { memcpy(m, arena, n); g_chunks[c].blob[l].p = m; g_chunks[c].blob[l].n = n; g_ramChunks += n; g_blobUse[s] = now; }
             }
         }
+    } else if (g_info[c].bytes[l] && IsFine((int)j, l) && g_fineState[j] != 2) {    // its fine part was let go far away: cut it again
+        if (g_fineState[j] == 0) {
+            if (now - g_fineWant[j] > 1000 || d < g_fineDist[j]) g_fineDist[j] = d;
+            g_fineWant[j] = now; SetEvent(g_workEv);
+        }
+        hd->status = C3H_ST_PENDING; g_finePending++;
     } else hd->status = C3H_ST_EMPTY;
     LeaveCriticalSection(&g_tileLock);
 }
@@ -1225,17 +1520,21 @@ int main(int argc, char** argv) {
                 snprintf(hd->resp_msg, sizeof hd->resp_msg,
                     "memory: chunks %llu MB + textures %llu MB (max %llu MB, available %llu MB, reserve %llu MB); answers from memory %u, from cache files %u, "
                     "loaded ahead %u chunks %u textures, let go %u chunks %u textures; tiles cut %u, with cache file %u, dropped %u (%llu MB without file); "
-                    "slots %u of %u; textures %u; reading tile %d",
+                    "slots %u of %u; textures %u; reading tile %d; disk: cache %.1f GB (others %.1f GB), deleted %u fine parts %u tiles %u landscapes, %u answers waited for a fine part",
                     (unsigned long long)(g_ramChunks >> 20), (unsigned long long)(g_texCacheBytes >> 20), (unsigned long long)(g_ramCap >> 20),
                     (unsigned long long)(ms.ullAvailPhys >> 20), (unsigned long long)(g_ramReserve >> 20), g_ramHits, g_cacheHits,
                     g_aheadLoaded, g_texAhead, g_ramEvicted, g_texEvicted, g_tilesRead, g_tilesCached, g_tilesDropped, (unsigned long long)(g_lazyBytes >> 20),
-                    g_lazy ? g_nextExtra : g_nchunks, g_lazy ? g_cap : g_nchunks, g_ntex, g_busyTile);
+                    g_lazy ? g_nextExtra : g_nchunks, g_lazy ? g_cap : g_nchunks, g_ntex, g_busyTile,
+                    g_diskThis / 1073741824.0, g_diskOthers / 1073741824.0, g_delFine, g_delAll, g_delOther, g_finePending);
                 hd->resp_msg[sizeof hd->resp_msg - 1] = 0; }
             break; }
         case C3H_REQ_PREFETCH: {                                    // the mod's list of what it will probably want soon (replaces the last)
             uint32_t n = ((const C3hPrefetch*)arena)->n;
             if (n > C3H_MAX_PREFETCH) n = C3H_MAX_PREFETCH;
             if (!g_lazy) break;
+            g_camX = hd->req_arg[0]; g_camY = hd->req_arg[1];       // camera (world metres) and what the mod may want around it
+            if (hd->req_arg[3] > 0) g_needR = hd->req_arg[3];
+            MemoryBarrier(); g_camKnown = 1;
             EnterCriticalSection(&g_prefLock);
             g_pref = realloc(g_pref, ((size_t)n + 1) * sizeof *g_pref);
             memcpy(g_pref, arena + sizeof(C3hPrefetch), (size_t)n * sizeof *g_pref); g_npref = n; g_prefGen++;

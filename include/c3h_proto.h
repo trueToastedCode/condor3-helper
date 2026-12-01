@@ -12,7 +12,7 @@
 #include <stdint.h>
 
 #define C3H_MAGIC        0x48334343u     /* 'CC3H' */
-#define C3H_VERSION      6u
+#define C3H_VERSION      7u
 #define C3H_HEADER_SIZE  4096u
 #define C3H_ARENA_SIZE   (48u << 20)     /* answer buffer; also limits the size of one chunk / texture */
 
@@ -25,6 +25,8 @@ enum {
     C3H_REQ_QUIT    = 5,
     C3H_REQ_PREFETCH = 6   // the mod writes C3hPrefetch + C3hPrefetchItem[n] into the arena first: chunks it will probably want soon
                            // (nearest first; replaces the previous list). The helper loads them into memory in the background.
+                           // req_arg = {camera x, camera y, camera z (world metres), radius the mod may want (view range + look-ahead)}:
+                           // the helper deletes cache files far from the camera (never within that radius + 5 km)
 };
 
 // status of a CHUNK answer

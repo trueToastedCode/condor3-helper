@@ -65,3 +65,14 @@ that is free, look-ahead):
     own work in that frame is under 2 ms, so the time is spent inside the game once the model is in its list (draw or collision
     test). Not found yet; with `range 1000` it does not happen.
   - ~4 s at the very start of every flight, also without our streaming work (stream thread idle): the game's start.
+
+## Bounded cache (v7: coarse and fine cache files, deleted by distance while flying)
+- Split of the cached bytes (50 Oahu tiles): L19/L20 13.1 GB (90 %), L18/L17/generated 1.5 GB. Tile 9 6: 1966 MB fine, 92 MB coarse.
+- Jump test (test settings: fine parts deleted beyond 25 km, whole tiles beyond 40 km): at Wheeler 12.8 GB; jump ~46 km away: within
+  seconds 18 fine parts and 29 whole tiles were deleted, cache 5.3 GB; back at Wheeler the tiles came back (tile 8 6: only its fine
+  part cut again, 1019 MB; 9 6 cut completely), 63 L20 and 102 L19 chunks resident again; 258 answers waited for a fine part meanwhile.
+- With the defaults (30 / 60 km) Oahu is mostly within reach: 12.4 GB after Wheeler -> Waianae ridge (2.1 GB coarse, 10.3 GB fine).
+- Cutting a dense tile needs ~3x its source files in memory for a while: the helper now gives back its own cache first (up to 2.2 GB
+  before tile 5 5), so the game's memory is not paged out for it.
+- Remaining slow frames are the same as before: the game's terrain refresh (~250 ms), and 350-560 ms while a dense tile is cut or
+  a particular chunk goes live; after a jump, while ~20 tiles are cut and written at once, up to ~1 s.
