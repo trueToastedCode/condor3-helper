@@ -179,6 +179,8 @@ static float      g_fineKm = 30.0f, g_keepKm = 60.0f, g_capGb = 200.0f, g_minFre
 static double     g_needR = 17000.0;                              // what the mod may want (view range + look-ahead), from PREFETCH
 static volatile LONG g_camKnown; static volatile double g_camX, g_camY;   // camera (world, x west / y north), from PREFETCH
 static char       g_gameDir[MAX_PATH];
+static char       g_cacheRoot[MAX_PATH];                          // folder of the landscapes' cache folders: <cache_dir>\agcache or <game>\postfx\agcache
+static char       g_cacheDirCfg[MAX_PATH];                        // cache_dir from agstream.txt (empty = <game>\postfx)
 typedef struct { char name[MAX_PATH]; uint64_t bytes; FILETIME used; } OtherLs;   // cache folders of the other landscapes
 static OtherLs*   g_others; static int g_nothers;
 
@@ -468,6 +470,10 @@ static void TexEvict(int keep, uint64_t limit);
 static void CloseH(HANDLE* h);
 static void CacheHousekeeping(const char* game, const char* name);
 static void CacheFolderClean(void);
+static void ReadCacheSettings(const char* game);
+static void CacheRootSet(const char* game);
+static uint64_t DeleteOwnFolder(const char* dir);
+static int OwnCacheFile(const char* name);
 static DWORD WINAPI TileWorker(LPVOID unused) {
     (void)unused;
     for (;;) { LONG k = InterlockedIncrement(&g_nextJob) - 1; if (k >= g_njobs) return 0; ProcessTile(&g_jobs[k]); }
@@ -573,15 +579,17 @@ static int OpenLandscape(const char* dir, char* msg) {
                 }
             }
         }
-        // cache folder: <game>\postfx\agcache\<landscape> (the game folder is two levels above the landscape)
+        // cache folder: <root>\<landscape>, root = <cache_dir>\agcache or <game>\postfx\agcache (the game is two levels above the landscape)
         {   char game[MAX_PATH], *s1; const char* nm = strrchr(dir, '\\'); nm = nm ? nm + 1 : dir;
             strncpy(game, dir, sizeof game - 1); game[sizeof game - 1] = 0;
             if ((s1 = strrchr(game, '\\')) != NULL) { *s1 = 0; if ((s1 = strrchr(game, '\\')) != NULL) *s1 = 0; }
+            strncpy(g_gameDir, game, sizeof g_gameDir - 1);
             _snprintf(p, sizeof p, "%s\\postfx", game); CreateDirectoryA(p, NULL);
-            _snprintf(p, sizeof p, "%s\\postfx\\agcache", game); CreateDirectoryA(p, NULL);
-            _snprintf(g_cacheDir, sizeof g_cacheDir, "%s\\postfx\\agcache\\%s", game, nm); CreateDirectoryA(g_cacheDir, NULL);
+            ReadCacheSettings(game);
+            CacheRootSet(game);                                   // (a cache that moved elsewhere is deleted at its old place)
+            _snprintf(g_cacheDir, sizeof g_cacheDir, "%s\\%s", g_cacheRoot, nm); CreateDirectoryA(g_cacheDir, NULL);
             if (GetFileAttributesA(g_cacheDir) == INVALID_FILE_ATTRIBUTES) { Log("cannot create %s: no cache files", g_cacheDir); g_cacheDir[0] = 0; }
-            else CacheHousekeeping(game, nm); }                   // settings, other landscapes' caches (sizes, gone ones deleted)
+            else CacheHousekeeping(game, nm); }                   // other landscapes' caches (sizes, gone ones deleted)
         for (k = 0; k < g_njobs; k++) for (s2 = 0; s2 < per; s2++) {
             const TileJob* J = &g_jobs[k]; C3hChunkInfo* in = &g_info[(size_t)k * per + s2]; int ci = (int)(s2 / g_cpt), cj = (int)(s2 % g_cpt), l; float cell = 0;
             g_slotTile[(size_t)k * per + s2] = (uint32_t)k;
@@ -727,17 +735,12 @@ static void DeleteTileCache(int j, int all, double dist) {
 // Disk room for new cache files: at most g_capGb for all landscapes, at least g_minFreeGb free. Makes room if it can (worker thread):
 // first the other landscapes (least recently flown first), then the tiles of this one farthest from the camera, never one in view.
 static int EvictOtherLandscape(void) {
-    int i, best = -1; char p[MAX_PATH * 2], q[MAX_PATH * 2]; WIN32_FIND_DATAA fd; HANDLE h;
+    int i, best = -1; char p[MAX_PATH * 2]; uint64_t bytes;
     for (i = 0; i < g_nothers; i++) if (best < 0 || CompareFileTime(&g_others[i].used, &g_others[best].used) < 0) best = i;
     if (best < 0) return 0;
-    _snprintf(p, sizeof p, "%s\\postfx\\agcache\\%s\\*", g_gameDir, g_others[best].name);
-    if ((h = FindFirstFileA(p, &fd)) != INVALID_HANDLE_VALUE) {
-        do if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) { _snprintf(q, sizeof q, "%s\\postfx\\agcache\\%s\\%s", g_gameDir, g_others[best].name, fd.cFileName); DeleteFileA(q); }
-        while (FindNextFileA(h, &fd));
-        FindClose(h);
-    }
-    _snprintf(p, sizeof p, "%s\\postfx\\agcache\\%s", g_gameDir, g_others[best].name); RemoveDirectoryA(p);
-    Log("disk: cache of landscape %s deleted (%.0f MB, least recently flown) to stay within the limits", g_others[best].name, g_others[best].bytes / 1048576.0);
+    _snprintf(p, sizeof p, "%s\\%s", g_cacheRoot, g_others[best].name);
+    bytes = DeleteOwnFolder(p);
+    Log("disk: cache of landscape %s deleted (%.0f MB, least recently flown) to stay within the limits", g_others[best].name, bytes / 1048576.0);
     g_diskOthers -= g_others[best].bytes; g_delOther++;
     g_others[best] = g_others[--g_nothers];
     return 1;
@@ -775,44 +778,118 @@ static int WriteBlobs(HANDLE h, const Leaf* lf, uint32_t n, uint32_t lodMask, co
     return 1;
 }
 
-// OPEN: the cache settings (cache_* in <game>\postfx\agstream.txt); the other landscapes' cache folders: deleted when the landscape is
-// gone, else counted (size, when last flown: their "lastused" file); this landscape is marked as flown now.
-static void CacheHousekeeping(const char* game, const char* name) {
-    char p[MAX_PATH * 2], q[MAX_PATH * 2], line[256]; FILE* f; WIN32_FIND_DATAA fd, fd2; HANDLE h, h2;
-    strncpy(g_gameDir, game, sizeof g_gameDir - 1);
+// The cache settings (cache_* in <game>\postfx\agstream.txt), read at OPEN. cache_dir is a folder path (rest of the line, without a
+// trailing "# comment" or quotes); empty = <game>\postfx.
+static void ReadCacheSettings(const char* game) {
+    char p[MAX_PATH * 2], line[600]; FILE* f;
+    g_cacheDirCfg[0] = 0;
     _snprintf(p, sizeof p, "%s\\postfx\\agstream.txt", game);
-    if ((f = fopen(p, "r")) != NULL) {
-        while (fgets(line, sizeof line, f)) {
-            char k[32]; float v;
-            if (line[0] == '#' || sscanf(line, "%31s %f", k, &v) != 2) continue;
-            if (!_stricmp(k, "cache_fine_km") && v > 0) g_fineKm = v;
-            else if (!_stricmp(k, "cache_keep_km") && v > 0) g_keepKm = v;
-            else if (!_stricmp(k, "cache_gb") && v > 0) g_capGb = v;
-            else if (!_stricmp(k, "cache_min_free_gb") && v >= 0) g_minFreeGb = v;
+    if (!(f = fopen(p, "r"))) return;
+    while (fgets(line, sizeof line, f)) {
+        char k[32]; float v;
+        if (line[0] == '#') continue;
+        if (!_strnicmp(line, "cache_dir", 9) && (line[9] == ' ' || line[9] == '\t' || line[9] == '\r' || line[9] == '\n' || !line[9])) {
+            char* s = line + 9; char* h; size_t n;
+            while (*s == ' ' || *s == '\t') s++;
+            if (*s == '#') *s = 0;
+            if ((h = strstr(s, " #")) != NULL) *h = 0;
+            if ((h = strstr(s, "\t#")) != NULL) *h = 0;
+            s[strcspn(s, "\r\n")] = 0;
+            n = strlen(s); while (n && (s[n - 1] == ' ' || s[n - 1] == '\t')) s[--n] = 0;
+            if (n >= 2 && s[0] == '"' && s[n - 1] == '"') { s[n - 1] = 0; s++; n -= 2; }
+            while (n > 3 && (s[n - 1] == '\\' || s[n - 1] == '/')) s[--n] = 0;      // (keeps "E:\")
+            strncpy(g_cacheDirCfg, s, sizeof g_cacheDirCfg - 1); g_cacheDirCfg[sizeof g_cacheDirCfg - 1] = 0;
+            continue;
         }
-        fclose(f);
+        if (sscanf(line, "%31s %f", k, &v) != 2) continue;
+        if (!_stricmp(k, "cache_fine_km") && v > 0) g_fineKm = v;
+        else if (!_stricmp(k, "cache_keep_km") && v > 0) g_keepKm = v;
+        else if (!_stricmp(k, "cache_gb") && v > 0) g_capGb = v;
+        else if (!_stricmp(k, "cache_min_free_gb") && v >= 0) g_minFreeGb = v;
     }
+    fclose(f);
+}
+// creates every missing folder of path; 1 = it is a folder now
+static int MakeDirs(const char* path) {
+    char p[MAX_PATH * 2]; size_t i, n; DWORD a;
+    strncpy(p, path, sizeof p - 1); p[sizeof p - 1] = 0; n = strlen(p);
+    for (i = 3; i <= n; i++) if (p[i] == '\\' || p[i] == '/' || !p[i]) { char c = p[i]; p[i] = 0; CreateDirectoryA(p, NULL); p[i] = c; }
+    a = GetFileAttributesA(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+// Only the helper's own files are ever deleted: cache files, their temporary files and the "lastused" mark.
+static int OwnCacheFile(const char* name) {
+    const char* e = strrchr(name, '.');
+    return !_stricmp(name, "lastused") || (e && (!_stricmp(e, ".c3hc") || !_stricmp(e, ".fine") || !_stricmp(e, ".tmp")));
+}
+// Deletes the helper's files in folder dir, then the folder if it is empty now; returns the bytes deleted.
+static uint64_t DeleteOwnFolder(const char* dir) {
+    char p[MAX_PATH * 2]; WIN32_FIND_DATAA fd; HANDLE h; uint64_t bytes = 0;
+    _snprintf(p, sizeof p, "%s\\*", dir);
+    if ((h = FindFirstFileA(p, &fd)) != INVALID_HANDLE_VALUE) {
+        do if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && OwnCacheFile(fd.cFileName)) {
+            _snprintf(p, sizeof p, "%s\\%s", dir, fd.cFileName);
+            if (DeleteFileA(p)) bytes += ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryA(dir);
+    return bytes;
+}
+// The cache root: <cache_dir>\agcache, or <game>\postfx\agcache. Where it was last time is in <game>\postfx\agcache_location.txt:
+// when it moved, the old one is deleted (only landscape folders the helper made, with their "lastused" mark).
+static void CacheRootSet(const char* game) {
+    char def[MAX_PATH], locf[MAX_PATH], old[MAX_PATH] = ""; FILE* f;
+    _snprintf(def, sizeof def, "%s\\postfx\\agcache", game);
+    if (g_cacheDirCfg[0]) {
+        _snprintf(g_cacheRoot, sizeof g_cacheRoot, "%s\\agcache", g_cacheDirCfg);
+        if (!MakeDirs(g_cacheRoot)) { Log("cache_dir %s: cannot create %s, the cache stays in %s", g_cacheDirCfg, g_cacheRoot, def); strcpy(g_cacheRoot, def); }
+    } else strcpy(g_cacheRoot, def);
+    MakeDirs(g_cacheRoot);
+    _snprintf(locf, sizeof locf, "%s\\postfx\\agcache_location.txt", game);
+    if ((f = fopen(locf, "r")) != NULL) { if (fgets(old, sizeof old, f)) old[strcspn(old, "\r\n")] = 0; fclose(f); }
+    else if (_stricmp(g_cacheRoot, def)) strcpy(old, def);               // no file yet: the cache was in the default place
+    if (old[0] && _stricmp(old, g_cacheRoot) && strlen(old) > 8 && !_stricmp(old + strlen(old) - 8, "\\agcache")) {
+        char p[MAX_PATH * 2], q[MAX_PATH * 2]; WIN32_FIND_DATAA fd; HANDLE h; uint64_t bytes = 0;
+        _snprintf(p, sizeof p, "%s\\*", old);
+        if ((h = FindFirstFileA(p, &fd)) != INVALID_HANDLE_VALUE) {
+            do if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != '.') {
+                _snprintf(q, sizeof q, "%s\\%s\\lastused", old, fd.cFileName);
+                if (GetFileAttributesA(q) == INVALID_FILE_ATTRIBUTES) continue;       // not one of ours
+                _snprintf(q, sizeof q, "%s\\%s", old, fd.cFileName); bytes += DeleteOwnFolder(q);
+            } while (FindNextFileA(h, &fd));
+            FindClose(h);
+        }
+        RemoveDirectoryA(old);
+        Log("cache moved from %s to %s: the old one was deleted (%.0f MB)", old, g_cacheRoot, bytes / 1048576.0);
+    }
+    if ((f = fopen(locf, "w")) != NULL) { fprintf(f, "%s\n", g_cacheRoot); fclose(f); }
+}
+// OPEN: the other landscapes' cache folders in the root: deleted when the landscape is gone, else counted (size, when last flown:
+// their "lastused" mark); this landscape is marked as flown now. Folders without the mark are not ours and are left alone.
+static void CacheHousekeeping(const char* game, const char* name) {
+    char p[MAX_PATH * 2], q[MAX_PATH * 2]; WIN32_FIND_DATAA fd, fd2; HANDLE h, h2;
     _snprintf(p, sizeof p, "%s\\lastused", g_cacheDir);
     {   HANDLE t = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); if (t != INVALID_HANDLE_VALUE) CloseHandle(t); }
-    _snprintf(p, sizeof p, "%s\\postfx\\agcache\\*", game);
+    _snprintf(p, sizeof p, "%s\\*", g_cacheRoot);
     if ((h = FindFirstFileA(p, &fd)) == INVALID_HANDLE_VALUE) return;
     do {
         OtherLs o; int gone;
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.' || !_stricmp(fd.cFileName, name)) continue;
+        _snprintf(q, sizeof q, "%s\\%s\\lastused", g_cacheRoot, fd.cFileName);
+        if (GetFileAttributesA(q) == INVALID_FILE_ATTRIBUTES) continue;                // not one of ours
         _snprintf(q, sizeof q, "%s\\Landscapes\\%s", game, fd.cFileName);
         gone = GetFileAttributesA(q) == INVALID_FILE_ATTRIBUTES;
+        _snprintf(q, sizeof q, "%s\\%s", g_cacheRoot, fd.cFileName);
+        if (gone) { double mb = DeleteOwnFolder(q) / 1048576.0; Log("cache of landscape %s deleted: the landscape is gone (%.0f MB)", fd.cFileName, mb); g_delOther++; continue; }
         memset(&o, 0, sizeof o); strncpy(o.name, fd.cFileName, sizeof o.name - 1); o.used = fd.ftLastWriteTime;
-        _snprintf(q, sizeof q, "%s\\postfx\\agcache\\%s\\*", game, fd.cFileName);
+        _snprintf(q, sizeof q, "%s\\%s\\*", g_cacheRoot, fd.cFileName);
         if ((h2 = FindFirstFileA(q, &fd2)) != INVALID_HANDLE_VALUE) {
-            do if (!(fd2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                if (gone) { _snprintf(q, sizeof q, "%s\\postfx\\agcache\\%s\\%s", game, fd.cFileName, fd2.cFileName); DeleteFileA(q); }
-                else { o.bytes += ((uint64_t)fd2.nFileSizeHigh << 32) | fd2.nFileSizeLow; if (!_stricmp(fd2.cFileName, "lastused")) o.used = fd2.ftLastWriteTime; }
+            do if (!(fd2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && OwnCacheFile(fd2.cFileName)) {
+                o.bytes += ((uint64_t)fd2.nFileSizeHigh << 32) | fd2.nFileSizeLow;
+                if (!_stricmp(fd2.cFileName, "lastused")) o.used = fd2.ftLastWriteTime;
             } while (FindNextFileA(h2, &fd2));
             FindClose(h2);
-        }
-        if (gone) {
-            _snprintf(q, sizeof q, "%s\\postfx\\agcache\\%s", game, fd.cFileName); RemoveDirectoryA(q);
-            Log("cache of landscape %s deleted: the landscape is gone", fd.cFileName); g_delOther++; continue;
         }
         g_others = realloc(g_others, ((size_t)g_nothers + 1) * sizeof *g_others); g_others[g_nothers++] = o; g_diskOthers += o.bytes;
     } while (FindNextFileA(h, &fd));
@@ -827,7 +904,7 @@ static void CacheFolderClean(void) {
     do {
         int tx, ty, k, keep = 0; char ext[16] = "";
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        if (!_stricmp(fd.cFileName, "lastused")) continue;
+        if (!_stricmp(fd.cFileName, "lastused") || !OwnCacheFile(fd.cFileName)) continue;   // (other files are never touched)
         if (sscanf(fd.cFileName, "t%3d%3d.%15s", &tx, &ty, ext) == 3 && (!_stricmp(ext, "c3hc") || !_stricmp(ext, "fine")))
             for (k = 0; k < g_njobs; k++) if (g_jobs[k].tx == tx && g_jobs[k].ty == ty) { keep = !_stricmp(ext, "c3hc") ? g_tileFile[k] != NULL : g_tileFine[k] != NULL; break; }
         if (keep) continue;

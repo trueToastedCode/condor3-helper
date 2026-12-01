@@ -27,7 +27,9 @@ This project moves the heavy data out of the game:
   (60) are deleted while flying (the camera comes with `C3H_REQ_PREFETCH`; never within the mod's range + look-ahead + 5 km); a tile
   wanted again is cut again (only its fine part when the coarse one is still there). At OPEN, caches of landscapes that are gone and
   out-of-date / left-over files go. Last resorts: `cache_gb` (200) for all landscapes, `cache_min_free_gb` (20) free on the disk.
-  The settings are read from `<game>\postfx\agstream.txt` at OPEN.
+  The settings are read from `<game>\postfx\agstream.txt` at OPEN; `cache_dir` puts the cache into `<cache_dir>\agcache` (e.g. on an
+  SSD); where it was is kept in `<game>\postfx\agcache_location.txt`, and when it moves the old one is deleted. Only the helper's own
+  files (`*.c3hc`, `*.fine`, `*.tmp`, `lastused`) in its own folders (with a `lastused` mark) are ever deleted.
 - memory: being 64-bit, the helper keeps chunk answers and texture files in memory as long as the machine can spare it (at most half
   the RAM; a fifth of the RAM, at least 2.5 GB, always stays available for the game and Windows; least recently used goes first).
   The mod sends once a second what it will want when the camera is `ahead` metres closer (`C3H_REQ_PREFETCH`); the helper cuts those
