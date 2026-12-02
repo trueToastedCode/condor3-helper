@@ -96,3 +96,25 @@ hardly moves. Flying straight was already smooth; they came in turns.
   130-150 ms update frame ~2.5 min in, also with `nogpu 1`), circle 35-45 -> 0-3, straight back ~12 -> 1. What is left is a single
   late frame now and then (GPU, 20-25 ms in Present) and, when other programs claim GPU memory (VRAM of the process dropped to 3.9 GB
   in one run), a burst of late frames until it comes back.
+
+## Landscape refresh hitch (autopilot flight and frozen 2.5 km jumps, 2026-12-02)
+Every few km the game's main thread rebuilds the terrain window (FUN_006D6xxx, stages timed with instrument points after each
+call): Land.Refresh 0x75EF8C 50-58 ms (800 CreateBuffer calls, 22 ms; 105 000 `Copy()` of small float arrays, 118 MB, through the
+game's FPU `Move`), Thermals.AfterTesselate 10-20 ms (a linear "thermal of this source exists?" scan per new source), MiddleClouds
+11 ms (two `TBitmap.ScanLine` per row, each one a `GdiFlush` system call), then in the same frame's world update the first update
+of ~170 new thermals with 25-80 cloud creations (7-25 ms) and a full update of all ~3 000 thermals forced by the byte 0x7D971C
+(~15 ms). The refresh frame: 117-137 ms.
+- Fixes (mod, same results built): terrain buffers recycled by size class (CreateBuffer 22 -> 4.5 ms), the arrays copied into the
+  old ones when length and reference count allow (no alloc/free), `Move` = memmove, a hash set for the thermal lookup, the GdiFlush
+  calls inside MiddleClouds after the first one skipped, and ~2 ms per frame budgets for the new thermals' first updates, their
+  clouds, and the forced updates (the rest a few frames later).
+- Result: refresh 41-55 ms, refresh frame 60-75 ms (update after the refresh 17-40 -> 5 ms). A 4-minute flight at 180 km/h
+  (`frames on`, profiler off for half of it): the two refresh frames (65, 72 ms), the airport frame (43 ms), otherwise 60 fps.
+- Airports: Kaneohe's model loads 4 textures on the main thread when it comes into range: 390-410 ms, of which D3DX computing the
+  mips of a 2176x1920 32-bit ground texture on the CPU ~150 ms; with GPU mips 210-230 ms, the rest waiting in NtReadFile (hard
+  disk; reading the files ahead into the Windows file cache did not help, they were gone again within minutes on this machine:
+  c3helper holding 5.4 GB, Docker open). With the airport textures of the landscape kept in memory (read at the first refresh,
+  at most 64 MB; Oahu 33 MB) and loaded from there: 33 ms (the .c3d model is still read from disk).
+- Measuring note: the sampling profiler used to suspend the render thread for its whole stack walk at normal priority; when the
+  sampler got preempted meanwhile the render thread stood still for a scheduler quantum (15-60 ms "slow thermal updates" that did
+  not exist without it). It now copies the stack while the thread is suspended and runs at time critical priority.
