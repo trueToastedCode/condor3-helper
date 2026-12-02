@@ -51,6 +51,8 @@ typedef struct C3hHeader {
     int32_t  status;                    // 0 = ok, 1 = ok but empty (CHUNK: this chunk has nothing, never ask again), < 0 = error
     uint32_t resp_size;                 // valid bytes in the arena
     char     resp_msg[512];
+    volatile uint32_t helper_private_mb; // helper: its own private memory in MB, about once a second (0 = an older helper). The mod
+                                         // cannot read it itself: from a 32-bit process every way to ask stops at 4 GB.
 } C3hHeader;
 
 #define C3H_MAX_LOD 4

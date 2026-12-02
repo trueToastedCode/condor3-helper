@@ -6,6 +6,8 @@
 // The mod creates the shared objects (Local\c3h_<pid>_*) before starting us; we exit when the game exits or on C3H_REQ_QUIT.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#define PSAPI_VERSION 2                                           // K32GetProcessMemoryInfo from kernel32
+#include <psapi.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1560,6 +1562,18 @@ static void ServeLazy(C3hHeader* hd, uint8_t* arena, uint32_t c, int l) {
     LeaveCriticalSection(&g_tileLock);
 }
 
+// Own private memory into the shared header once a second, for the mod's performance overlay (on its own thread, so it stays
+// current while the main loop is busy, e.g. reading a landscape at OPEN).
+static DWORD WINAPI MemReportThread(LPVOID p) {
+    C3hHeader* hd = (C3hHeader*)p;
+    for (;;) {
+        PROCESS_MEMORY_COUNTERS pc; pc.cb = sizeof pc;
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pc, sizeof pc)) hd->helper_private_mb = (uint32_t)(pc.PagefileUsage >> 20);
+        Sleep(1000);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     DWORD pid = 0; char name[64], logp[MAX_PATH] = ""; int i;
     HANDLE map, evReq, evDone, game; C3hHeader* hd; uint8_t* arena;
@@ -1582,6 +1596,7 @@ int main(int argc, char** argv) {
     hd = (C3hHeader*)MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 0);
     if (!hd || hd->magic != C3H_MAGIC || hd->version != C3H_VERSION) { Log("shared header mismatch (%p)", (void*)hd); return 4; }
     arena = (uint8_t*)hd + hd->header_size;
+    CloseHandle(CreateThread(NULL, 64 * 1024, MemReportThread, hd, 0, NULL));
     hd->helper_ready = 1;
     Log("serving (arena %u MB, game handle %p)", hd->arena_size >> 20, game);
     for (;;) {
