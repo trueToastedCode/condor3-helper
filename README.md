@@ -30,8 +30,10 @@ This project moves the heavy data out of the game:
   The settings are read from `<game>\postfx\agstream.txt` at OPEN; `cache_dir` puts the cache into `<cache_dir>\agcache` (e.g. on an
   SSD); where it was is kept in `<game>\postfx\agcache_location.txt`, and when it moves the old one is deleted. Only the helper's own
   files (`*.c3hc`, `*.fine`, `*.tmp`, `lastused`) in its own folders (with a `lastused` mark) are ever deleted.
-- memory: being 64-bit, the helper keeps chunk answers and texture files in memory as long as the machine can spare it (at most half
-  the RAM; a fifth of the RAM, at least 2.5 GB, always stays available for the game and Windows; least recently used goes first).
+- memory: being 64-bit, the helper keeps chunk answers and texture files in memory as long as the machine can spare it: it grows
+  only while more than `mem_keep_gb` (agstream.txt, default 4 GB) stays available (free memory plus Windows' file cache) for the
+  game, Windows and other programs, and gives back the least recently used when it drops below; `mem_max_gb` (default 0 = none)
+  caps what it holds. Both are read at every landscape OPEN.
   The mod sends once a second what it will want when the camera is `ahead` metres closer (`C3H_REQ_PREFETCH`); the helper cuts those
   tiles and loads those chunks and their textures before they are asked for.
 - the two talk through shared memory in the same CrossOver bottle / Windows session (`include/c3h_proto.h`).

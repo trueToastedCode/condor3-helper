@@ -122,16 +122,25 @@ static CRITICAL_SECTION g_texFileLock;                            // g_texfile /
 
 // ---- memory ------------------------------------------------------------------------------------------------------
 // The helper is 64-bit: it may hold far more than the game could. What it holds (chunk answers that also exist in a cache file,
-// texture files) is a cache in front of the disk and grows as long as the machine has memory to spare: at most g_ramCap
-// (half the RAM), and only while more than g_ramReserve stays available for the game and Windows. When the available memory
-// drops below the reserve (the game loads, another program starts), the least recently used is let go (MemTrim, worker thread).
+// texture files) is a cache in front of the disk and grows as long as the machine has memory to spare: only while more than
+// g_ramReserve stays available (free memory plus Windows' file cache) for the game, Windows and other programs, and at most g_ramCap.
+// When the available memory drops below the reserve (the game loads, another program starts), the least recently used is let go
+// (MemTrim, worker thread). Both come from agstream.txt (MemSettings, at OPEN): mem_keep_gb (default 4) = the reserve,
+// mem_max_gb (default 0 = no maximum of its own) = the cap.
 static uint64_t   g_ramCap, g_ramReserve, g_ramChunks; static unsigned g_ramEvicted, g_aheadLoaded, g_ramHits;
-static void MemInit(void) {
-    MEMORYSTATUSEX ms; ms.dwLength = sizeof ms; GlobalMemoryStatusEx(&ms);
-    g_ramCap = ms.ullTotalPhys / 2;
-    g_ramReserve = ms.ullTotalPhys / 5; if (g_ramReserve < (2560ull << 20)) g_ramReserve = 2560ull << 20; if (g_ramReserve > (6ull << 30)) g_ramReserve = 6ull << 30;
-    g_texBudget = g_ramCap / 4; if (g_texBudget < (384ull << 20)) g_texBudget = 384ull << 20;
+static float      g_memKeepGb = 4.0f, g_memMaxGb = 0.0f;
+static void MemSettings(void) {                                  // applies g_memKeepGb / g_memMaxGb
+    MEMORYSTATUSEX ms; uint64_t tot, keep;
+    ms.dwLength = sizeof ms; GlobalMemoryStatusEx(&ms); tot = ms.ullTotalPhys;
+    keep = (uint64_t)((double)g_memKeepGb * (1ull << 30));
+    if (keep < (1ull << 30)) keep = 1ull << 30;                  // at least 1 GB stays available
+    if (keep > tot - (1ull << 30)) keep = tot - (1ull << 30);
+    g_ramReserve = keep;
+    g_ramCap = g_memMaxGb > 0 ? (uint64_t)((double)g_memMaxGb * (1ull << 30)) : tot;
+    if (g_ramCap < (512ull << 20)) g_ramCap = 512ull << 20;
+    g_texBudget = (g_ramCap < tot / 2 ? g_ramCap : tot / 2) / 4; if (g_texBudget < (384ull << 20)) g_texBudget = 384ull << 20;
 }
+static void MemInit(void) { MemSettings(); }
 static int64_t MemHeadroom(void) {                                // bytes that may still be taken (< 0: give back)
     MEMORYSTATUSEX ms; int64_t h, c; ms.dwLength = sizeof ms; GlobalMemoryStatusEx(&ms);
     h = (int64_t)ms.ullAvailPhys - (int64_t)g_ramReserve;
@@ -471,6 +480,7 @@ static void CloseH(HANDLE* h);
 static void CacheHousekeeping(const char* game, const char* name);
 static void CacheFolderClean(void);
 static void ReadCacheSettings(const char* game);
+static void ReadMemSettings(const char* dir);
 static void CacheRootSet(const char* game);
 static uint64_t DeleteOwnFolder(const char* dir);
 static int OwnCacheFile(const char* name);
@@ -544,6 +554,7 @@ static int OpenLandscape(const char* dir, char* msg) {
         }
         free(lods.p);
     }
+    ReadMemSettings(dir);
     if (g_njobs > LAZY_TILES) {   // big landscape: slots only, tiles are read on demand (LazyWorker / ReadTile) or come from their cache files
         uint32_t per = g_cpt * g_cpt, s2, extra, ntexf, cached = 0; float cs = g_tile / g_cpt; MEMORYSTATUSEX ms; static HANDLE worker;
         g_nbase = (uint32_t)g_njobs * per;
@@ -808,6 +819,26 @@ static void ReadCacheSettings(const char* game) {
         else if (!_stricmp(k, "cache_min_free_gb") && v >= 0) g_minFreeGb = v;
     }
     fclose(f);
+}
+// The memory settings (mem_* in <game>\postfx\agstream.txt), read at every OPEN (dir = the landscape folder, the game two above).
+static void ReadMemSettings(const char* dir) {
+    char game[MAX_PATH], p[MAX_PATH * 2], line[600], *s1; FILE* f;
+    g_memKeepGb = 4.0f; g_memMaxGb = 0.0f;                       // (a line taken out of the file: back to the default)
+    strncpy(game, dir, sizeof game - 1); game[sizeof game - 1] = 0;
+    if ((s1 = strrchr(game, '\\')) != NULL) { *s1 = 0; if ((s1 = strrchr(game, '\\')) != NULL) *s1 = 0; }
+    _snprintf(p, sizeof p, "%s\\postfx\\agstream.txt", game);
+    if ((f = fopen(p, "r")) != NULL) {
+        while (fgets(line, sizeof line, f)) {
+            char k[32]; float v;
+            if (line[0] == '#' || sscanf(line, "%31s %f", k, &v) != 2) continue;
+            if (!_stricmp(k, "mem_keep_gb") && v >= 0) g_memKeepGb = v;
+            else if (!_stricmp(k, "mem_max_gb") && v >= 0) g_memMaxGb = v;
+        }
+        fclose(f);
+    }
+    MemSettings();
+    Log("memory: keeps %llu MB available for the game, Windows and other programs; holds at most %llu MB (mem_keep_gb %.1f, mem_max_gb %.1f)",
+        (unsigned long long)(g_ramReserve >> 20), (unsigned long long)(g_ramCap >> 20), g_memKeepGb, g_memMaxGb);
 }
 // creates every missing folder of path; 1 = it is a folder now
 static int MakeDirs(const char* path) {
