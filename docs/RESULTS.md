@@ -76,3 +76,23 @@ that is free, look-ahead):
   before tile 5 5), so the game's memory is not paged out for it.
 - Remaining slow frames are the same as before: the game's terrain refresh (~250 ms), and 350-560 ms while a dense tile is cut or
   a particular chunk goes live; after a jump, while ~20 tiles are cut and written at once, up to ~1 s.
+
+## Micro stutters in turns (autopilot flight, 2026-12-02; cache on the NVMe SSD, Firefox / Docker open)
+Test: `scripts/stutterflight.ps1` (mod repository): from 700 m above Wheeler, autopilot 120 km/h, 2 min straight 150 deg towards
+Pearl City, 1 min circle right with 25 deg bank, 1 min straight 330 deg; `frames on` (phases per frame, draw calls, VRAM, profiler).
+60 fps with vsync throughout; the "freezes" were single frames of 30-60 ms (2-4 refreshes showing the same image), the fps counter
+hardly moves. Flying straight was already smooth; they came in turns.
+- Found (one step at a time): not the streaming (0 ms streaming work in those frames, stream thread idle), not the simulation (the
+  glider moved exactly as far as it should every frame). With `nogpu 1` (our buildings not drawn) the same flight had no slow frame.
+  Our buildings held ~4.1 GB of VRAM (2.4 GB textures: every LOD at full 2048 size; 1.6 GB buffers), the process 6.3 of a 7.0 GB
+  budget; Windows took out what was not drawn recently (VRAM 6.3 -> 4.3 GB looking one way) and paged it back in when turning
+  (frozen 90 deg turns: 56-373 ms in the scene). And the game re-sorts the object lists of every terrain tile that comes into view
+  when the camera moved > 10 m since it was last drawn (FUN_0076EBEB), with an O(n^2) insertion sort through TList.Get/Put and a
+  compare callback (FUN_004B14C4): 20-300 lists, 4 000-78 000 items, up to ~90 ms in one frame.
+- Fixes: textures of LOD 1 / 2+ without their 1 / 2 finest mips (`texmip`, 2.4 -> 1.3 GB), buildings created with the highest
+  eviction priority (`evict`), the two hot sorts replaced by a merge sort of the float keys (frozen 90 deg turns: 86-108 ms -> no
+  frame over 30 ms).
+- Result, frames over 30 ms per phase of the flight (before -> after): straight 1 -> 0-1 (plus the game's landscape refresh, one
+  130-150 ms update frame ~2.5 min in, also with `nogpu 1`), circle 35-45 -> 0-3, straight back ~12 -> 1. What is left is a single
+  late frame now and then (GPU, 20-25 ms in Present) and, when other programs claim GPU memory (VRAM of the process dropped to 3.9 GB
+  in one run), a burst of late frames until it comes back.
