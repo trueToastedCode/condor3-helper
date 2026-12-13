@@ -1459,6 +1459,12 @@ static void TexEvict(int keep, uint64_t limit) {
         g_texCacheBytes -= g_texfile[best].n; free(g_texfile[best].p); g_texfile[best].p = NULL; g_texfile[best].n = 0; g_texEvicted++;
     }
 }
+// Where a texture string of a tile file lives. The autogen textures are relative to Autogen\ ("Textures\Office7.dds"), but the tile's own
+// ground texture is stored relative to the game folder ("Landscapes\<landscape>\Textures\tXXXYYY.dds"), as Condor itself reads it.
+static void TexPath(char* p, size_t cap, const char* tex) {
+    if (!_strnicmp(tex, "Landscapes\\", 11) && g_gameDir[0]) _snprintf(p, cap, "%s\\%s", g_gameDir, tex);
+    else _snprintf(p, cap, "%s\\Autogen\\%s", g_dir, tex);
+}
 // Makes sure texture id's file is in memory (read, PNG -> DDS, mip levels made); the reading happens outside the lock.
 // low = read with a low I/O priority (the worker, ahead of need). 0 = cannot be read.
 static int TexEnsure(int id, int low, char* msg) {
@@ -1466,7 +1472,7 @@ static int TexEnsure(int id, int low, char* msg) {
     EnterCriticalSection(&g_texFileLock);
     if (g_texfile[id].p) { g_texLast[id] = GetTickCount(); LeaveCriticalSection(&g_texFileLock); return 1; }
     LeaveCriticalSection(&g_texFileLock);
-    _snprintf(p, sizeof p, "%s\\Autogen\\%s", g_dir, g_tex[id]);
+    TexPath(p, sizeof p, g_tex[id]);
     f = low ? ReadFileLow(p) : ReadFileAll(p);
     if (!f.p) { if (msg) sprintf(msg, "cannot read %s", p); return 0; }
     if (f.n >= 8 && !memcmp(f.p, "\x89PNG", 4)) { if (PngToDds(&f)) Log("TEXTURE %d: %s is a PNG, converted to a 32-bit DDS", id, g_tex[id]); }
